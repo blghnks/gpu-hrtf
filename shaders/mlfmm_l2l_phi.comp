@@ -1,0 +1,68 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 64) in;
+
+struct InterpTap {
+    uint src;
+    uint phi_flip;
+    double weight;
+};
+
+layout(std430, binding = 0) readonly buffer InTmpBuf {
+    dvec2 tmp_in[];
+};
+
+layout(std430, binding = 1) readonly buffer RowPtrBuf {
+    uint row_ptr[];
+};
+
+layout(std430, binding = 2) readonly buffer TapBuf {
+    InterpTap taps[];
+};
+
+layout(std430, binding = 3) buffer ChildLocalBuf {
+    dvec2 l_child[];
+};
+
+layout(push_constant) uniform Params {
+    uint num_nodes;
+    uint n_theta_c;
+    uint n_phi_c;
+    uint n_phi_f;
+    uint num_rhs;
+} pc;
+
+void main() {
+    uint node_id = gl_WorkGroupID.x;
+    uint m_c = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    uint k_c = pc.n_theta_c * pc.n_phi_c;
+    if (node_id >= pc.num_nodes || m_c >= k_c) {
+        return;
+    }
+
+    uint pt = m_c / pc.n_phi_c;
+    uint qc = m_c - pt * pc.n_phi_c;
+
+    uint t_start = row_ptr[qc];
+    uint t_end = row_ptr[qc + 1u];
+
+    uint mid_stride = pc.n_theta_c * pc.n_phi_f;
+    uint in_base0 = node_id * mid_stride + pt * pc.n_phi_f;
+    uint in_base1 = (pc.num_nodes + node_id) * mid_stride + pt * pc.n_phi_f;
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+    for (uint t = t_start; t < t_end; ++t) {
+        InterpTap tap = taps[t];
+        acc0 += tmp_in[in_base0 + tap.src] * tap.weight;
+        if (pc.num_rhs > 1u) {
+            acc1 += tmp_in[in_base1 + tap.src] * tap.weight;
+        }
+    }
+
+    l_child[node_id * k_c + m_c] += acc0;
+    if (pc.num_rhs > 1u) {
+        l_child[(pc.num_nodes + node_id) * k_c + m_c] += acc1;
+    }
+}

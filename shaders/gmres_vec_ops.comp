@@ -1,0 +1,124 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// GPU GMRES vector operations (FP64):
+// mode 0: copy V[rhs][j] -> vec_x[slot]              (dispatch: (n.div_ceil(256), num_active, 1))
+// mode 1: w -= sum_{k<basis_len} h_tmp[k]*V[k], ||w||^2 -> partials[slot][0][wid_x] (dispatch: (64, num_active, 1))
+// mode 2: normalize w / h_next -> V[rhs][j + 1]      (dispatch: (n.div_ceil(256), num_active, 1))
+// mode 3: vec_x[slot] = sum_{k<basis_len} y[k]*V[k]  (dispatch: (n.div_ceil(256), num_active, 1))
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer VBasisBuf {
+    dvec2 v_basis[];
+};
+
+layout(std430, binding = 1) buffer VecXBuf {
+    dvec2 vec_x[];
+};
+
+layout(std430, binding = 2) buffer VecWBuf {
+    dvec2 vec_w[];
+};
+
+layout(std430, binding = 3) readonly buffer HTmpBuf {
+    dvec2 h_tmp[];
+};
+
+layout(std430, binding = 4) readonly buffer HBuf {
+    dvec2 h_buf[];
+};
+
+layout(std430, binding = 5) writeonly buffer PartialsBuf {
+    dvec2 partials[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint basis_len;     // for mode 0/2: j; for mode 1/3: k_count
+    uint v_stride_rhs;  // (restart + 1) * n
+    uint h_stride;      // restart + 4
+    uint p_stride_rhs;  // (restart + 2) * 64
+    uint flag_slot;     // restart + 1
+    uint rhs_map_0;
+    uint rhs_map_1;
+    uint mode;
+    uint is_pass2;
+} pc;
+
+shared double s_sq[256];
+
+void main() {
+    uint wid_x = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint rhs_id = (slot == 0u) ? pc.rhs_map_0 : pc.rhs_map_1;
+    uint h_base = slot * pc.h_stride;
+
+    if (pc.mode == 0u) {
+        uint i = wid_x * 256u + lid;
+        if (i < pc.n) {
+            vec_x[slot * pc.n + i] = v_basis[rhs_id * pc.v_stride_rhs + pc.basis_len * pc.n + i];
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        if (pc.is_pass2 != 0u && h_buf[h_base + pc.flag_slot].x < 0.5) {
+            return;
+        }
+        uint w_base = slot * pc.n;
+        uint v_rhs_base = rhs_id * pc.v_stride_rhs;
+        double sq = 0.0;
+        for (uint i = wid_x * 256u + lid; i < pc.n; i += 64u * 256u) {
+            dvec2 wi = vec_w[w_base + i];
+            for (uint k = 0u; k < pc.basis_len; ++k) {
+                dvec2 d = h_tmp[h_base + k];
+                dvec2 vi = v_basis[v_rhs_base + k * pc.n + i];
+                wi.x -= d.x * vi.x - d.y * vi.y;
+                wi.y -= d.x * vi.y + d.y * vi.x;
+            }
+            vec_w[w_base + i] = wi;
+            sq += wi.x * wi.x + wi.y * wi.y;
+        }
+        s_sq[lid] = sq;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                s_sq[lid] += s_sq[lid + s];
+            }
+            barrier();
+        }
+        if (lid == 0u) {
+            partials[slot * pc.p_stride_rhs + wid_x] = dvec2(s_sq[0], 0.0);
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint i = wid_x * 256u + lid;
+        if (i < pc.n) {
+            double h_next = h_buf[h_base + pc.flag_slot].y;
+            uint dst = rhs_id * pc.v_stride_rhs + (pc.basis_len + 1u) * pc.n + i;
+            if (h_next > 1e-15) {
+                v_basis[dst] = vec_w[slot * pc.n + i] * (1.0 / h_next);
+            } else {
+                v_basis[dst] = dvec2(0.0);
+            }
+        }
+        return;
+    }
+
+    // mode 3: linear combination vec_x[slot] = sum_{k<basis_len} h_tmp[slot][k] * V[rhs][k]
+    uint i = wid_x * 256u + lid;
+    if (i < pc.n) {
+        uint v_rhs_base = rhs_id * pc.v_stride_rhs;
+        dvec2 acc = dvec2(0.0);
+        for (uint k = 0u; k < pc.basis_len; ++k) {
+            dvec2 yk = h_tmp[h_base + k];
+            dvec2 vi = v_basis[v_rhs_base + k * pc.n + i];
+            acc.x += yk.x * vi.x - yk.y * vi.y;
+            acc.y += yk.x * vi.y + yk.y * vi.x;
+        }
+        vec_x[slot * pc.n + i] = acc;
+    }
+}

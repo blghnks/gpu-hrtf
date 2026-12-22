@@ -1,0 +1,412 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Pass 2: Compact, divergence-free assembly of special near-field pairs:
+//   [0..num_diag): diagonal singular pairs (i == j) — exact FP64 Duffy + Krishnasamy edge integral
+//   [num_diag..num_special): close subdivided pairs (i != j && ratdis < 1.3)
+layout(local_size_x = 64) in;
+
+struct ElemGeomF64 {
+    dvec4 v0_area;
+    dvec4 v1_jac;
+    dvec4 v2_thresh2;
+    dvec4 centroid_pad;
+    dvec4 normal_pad;
+};
+
+struct ElemBcF64 {
+    dvec4 adm_kind;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF64 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer BcBuf {
+    ElemBcF64 bcs[];
+};
+
+layout(std430, binding = 2) readonly buffer PairRowBuf {
+    uint pair_row[];
+};
+
+layout(std430, binding = 3) readonly buffer PairColBuf {
+    uint pair_col[];
+};
+
+layout(std430, binding = 4) writeonly buffer OutValsBuf {
+    dvec2 out_vals[];
+};
+
+layout(std430, binding = 5) readonly buffer SpecialPairsBuf {
+    uint special_pairs[];
+};
+
+layout(std430, binding = 6) writeonly buffer OutValsF32Buf {
+    vec2 out_vals_f32[];
+};
+
+layout(push_constant) uniform Params {
+    uint num_special;
+    uint pad;
+    double k;
+    double beta_im;
+} pc;
+
+const double INV_4PI = 0.07957747154594766788;
+const double INV_HALF_PI = 0.63661977236758134308;
+const double HALF_PI_HI = 1.57079632679489655800;
+const double HALF_PI_LO = 6.12323399573676603587e-17;
+
+const double G1D_3_X[3] = double[3](-0.7745966692414834, 0.0, 0.7745966692414834);
+const double G1D_3_W[3] = double[3](0.5555555555555556, 0.8888888888888888, 0.5555555555555556);
+const double G1D_4_X[4] = double[4](-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526);
+const double G1D_4_W[4] = double[4](0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538);
+
+const double CSI6[6] = double[6](1.0, 0.0, 0.0, 0.5, 0.0, 0.5);
+const double ETA6[6] = double[6](0.0, 1.0, 0.0, 0.5, 0.5, 0.0);
+
+const double TR4_S[4] = double[4](1.0 / 3.0, 0.2, 0.6, 0.2);
+const double TR4_T[4] = double[4](1.0 / 3.0, 0.2, 0.2, 0.6);
+const double TR4_W[4] = double[4](-27.0 / 96.0, 25.0 / 96.0, 25.0 / 96.0, 25.0 / 96.0);
+
+const double TR7_S[7] = double[7](
+    0.1012865073235, 0.7974269853531, 0.1012865073235,
+    0.4701420641051, 0.4701420641051, 0.0597158717898, 1.0 / 3.0
+);
+const double TR7_T[7] = double[7](
+    0.1012865073235, 0.1012865073235, 0.7974269853531,
+    0.0597158717898, 0.4701420641051, 0.4701420641051, 1.0 / 3.0
+);
+const double TR7_W[7] = double[7](
+    0.0629695902724, 0.0629695902724, 0.0629695902724,
+    0.06619707639425, 0.06619707639425, 0.06619707639425, 0.1125
+);
+
+const double TR13_S[13] = double[13](
+    0.0651301029022, 0.8697397941956, 0.0651301029022,
+    0.3128654960049, 0.6384441885698, 0.0486903154253,
+    0.6384441885698, 0.3128654960049, 0.0486903154253,
+    0.2603459660790, 0.4793080678419, 0.2603459660790, 1.0 / 3.0
+);
+const double TR13_T[13] = double[13](
+    0.0651301029022, 0.0651301029022, 0.8697397941956,
+    0.0486903154253, 0.3128654960049, 0.6384441885698,
+    0.0486903154253, 0.6384441885698, 0.3128654960049,
+    0.2603459660790, 0.2603459660790, 0.4793080678419, 1.0 / 3.0
+);
+const double TR13_W[13] = double[13](
+    0.0266736178044, 0.0266736178044, 0.0266736178044,
+    0.03855688044515, 0.03855688044515, 0.03855688044515,
+    0.03855688044515, 0.03855688044515, 0.03855688044515,
+    0.0878076287166, 0.0878076287166, 0.0878076287166, -0.07478502223385
+);
+
+dvec2 cmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+dvec2 cexp_i_f64(double angle) {
+    double n = floor(angle * INV_HALF_PI + 0.5);
+    double r = (angle - n * HALF_PI_HI) - n * HALF_PI_LO;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+        + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7
+        + r2 * (2.0876756987868100e-9 - 1.1470745597729725e-11 * r2))))));
+    double s = r * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+        + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6
+        + r2 * (-2.5052108385441720e-8 + r2 * (1.6059043836821613e-10
+        - 7.6471637318198165e-13 * r2)))))));
+    int q = int(mod(n, 4.0));
+    if (q < 0) q += 4;
+    if (q == 0) return dvec2(c, s);
+    if (q == 1) return dvec2(-s, c);
+    if (q == 2) return dvec2(-c, -s);
+    return dvec2(s, -c);
+}
+
+dvec2 cexp_i_fast(double angle) {
+    if (angle < 0.7853981633974483) {
+        double r2 = angle * angle;
+        double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+            + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7 + 2.0876756987868100e-9 * r2)))));
+        double s = angle * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+            + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6 - 2.5052108385441720e-8 * r2)))));
+        return dvec2(c, s);
+    }
+    float a = float(angle);
+    return dvec2(double(cos(a)), double(sin(a)));
+}
+
+dvec3 tri_pt(dvec3 v0, dvec3 v1, dvec3 v2, double s, double t) {
+    double w = 1.0 - s - t;
+    return s * v0 + t * v1 + w * v2;
+}
+
+int select_order(double ratdis) {
+    double x = 0.5 / max(ratdis, 1e-6);
+    double x2 = x * x;
+    double p = x * x2 * x2;
+    for (int m = 2; m <= 6; ++m) {
+        double mf = double(m);
+        double eg = 32.0 * p;
+        double eh = 64.0 * (2.0 * mf + 1.0) * p * x;
+        double ee = 128.0 * (mf + 1.0) * (2.0 * mf + 1.0) * p * x2;
+        if (eg < 1e-3 && eh < 1e-3 && ee < 1e-3) {
+            return m;
+        }
+        p *= x2;
+    }
+    return 6;
+}
+
+void eval_gp_rigid(
+    dvec3 x, dvec3 nx, dvec3 y, double d_dot_ny, double nx_ny, double wga, double k, double beta_im,
+    inout dvec2 m_acc
+) {
+    dvec3 diff = y - x;
+    double r = sqrt(dot(diff, diff));
+    double inv_r = 1.0 / r;
+    double scale = wga * inv_r * INV_4PI;
+    dvec2 zg = cexp_i_fast(k * r) * scale;
+    double dr_dny = d_dot_ny * inv_r;
+    double inv_r2 = inv_r * inv_r;
+    double rq = (-dot(diff, nx)) * d_dot_ny * inv_r2;
+    double t = 3.0 * rq + nx_ny;
+    m_acc += cmul(
+        zg,
+        dvec2(inv_r * (t - dr_dny), k * (dr_dny - rq) + beta_im * inv_r2 * t)
+    );
+}
+
+void eval_gp(
+    dvec3 x, dvec3 nx, dvec3 y, double d_dot_ny, double nx_ny, double wga, double k, double k2,
+    inout dvec2 g, inout dvec2 h, inout dvec2 hp, inout dvec2 e
+) {
+    dvec3 diff = y - x;
+    double r = sqrt(dot(diff, diff));
+    double inv_r = 1.0 / r;
+    double scale = wga * inv_r * INV_4PI;
+    dvec2 zg = cexp_i_fast(k * r) * scale;
+    dvec2 dg = cmul(zg, dvec2(-inv_r, k));
+
+    double dr_dny = d_dot_ny * inv_r;
+    double dr_dnx = -dot(diff, nx) * inv_r;
+    double rq = dr_dny * dr_dnx;
+    double inv_r2 = inv_r * inv_r;
+    dvec2 ze_fac = dvec2((3.0 * inv_r2 - k2) * rq + nx_ny * inv_r2, -k * inv_r * (3.0 * rq + nx_ny));
+
+    g += zg;
+    h += dg * dr_dny;
+    hp += dg * dr_dnx;
+    e += cmul(zg, ze_fac);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.num_special) {
+        return;
+    }
+
+    uint p = special_pairs[idx];
+    uint i = pair_row[p];
+    uint j = pair_col[p];
+
+    ElemGeomF64 ei = geom[i];
+    ElemGeomF64 ej = geom[j];
+    dvec3 x = ei.centroid_pad.xyz;
+    dvec3 nx = ei.normal_pad.xyz;
+    dvec3 v0 = ej.v0_area.xyz;
+    dvec3 v1 = ej.v1_jac.xyz;
+    dvec3 v2 = ej.v2_thresh2.xyz;
+    dvec3 ny = ej.normal_pad.xyz;
+    double area_j = ej.v0_area.w;
+    double jac_j = ej.v1_jac.w;
+    double nx_ny = dot(nx, ny);
+    double k = pc.k;
+    double k2 = k * k;
+    double beta_im = pc.beta_im;
+    dvec4 bc_j = bcs[j].adm_kind;
+    bool rigid_only = (abs(bc_j.z) < 0.5);
+
+    dvec2 m_ij = dvec2(0.0);
+    dvec2 g = dvec2(0.0);
+    dvec2 h = dvec2(0.0);
+    dvec2 hp = dvec2(0.0);
+    dvec2 e = dvec2(0.0);
+
+    if (i == j) {
+        dvec3 verts[3] = dvec3[3](v0, v1, v2);
+        for (int ieg = 0; ieg < 3; ++ieg) {
+            int ig1 = (ieg + 1) % 3;
+            int ig2 = ieg + 3;
+            dvec3 edge_vec = verts[ig1] - verts[ieg];
+            double edge_len = sqrt(dot(edge_vec, edge_vec));
+            dvec3 edge_dir = edge_vec / edge_len;
+            double half_sublen = edge_len / 8.0;
+
+            dvec2 zre = dvec2(0.0);
+            for (int isec = 0; isec < 4; ++isec) {
+                double secmid = -1.0 + (double(isec) + 0.5) * 0.5;
+                for (int ig = 0; ig < 3; ++ig) {
+                    double sga = secmid + G1D_3_X[ig] * 0.25;
+                    double wga = G1D_3_W[ig] * half_sublen;
+                    dvec3 y = verts[ieg] + edge_vec * (0.5 * (sga + 1.0));
+                    dvec3 diff = y - x;
+                    double r = sqrt(dot(diff, diff));
+                    double inv_r = 1.0 / r;
+                    dvec3 u = diff * inv_r;
+                    dvec2 zg = cexp_i_f64(k * r) * (inv_r * INV_4PI);
+                    dvec2 dg_dr = cmul(zg, dvec2(-inv_r, k));
+                    double cross_n = dot(cross(u, edge_dir), nx);
+                    zre += dg_dr * (cross_n * wga);
+                }
+            }
+            e += zre;
+
+            for (int isec = 0; isec < 2; ++isec) {
+                double s1 = (isec == 0) ? CSI6[ieg] : CSI6[ig2];
+                double t1 = (isec == 0) ? ETA6[ieg] : ETA6[ig2];
+                double s2 = (isec == 0) ? CSI6[ig2] : CSI6[ig1];
+                double t2 = (isec == 0) ? ETA6[ig2] : ETA6[ig1];
+
+                for (int ix = 0; ix < 4; ++ix) {
+                    double sga = G1D_4_X[ix];
+                    double wx = G1D_4_W[ix];
+                    double fs = 0.5 * (1.0 - sga) / 3.0;
+                    double fp = 0.25 * (1.0 + sga);
+                    for (int iy = 0; iy < 4; ++iy) {
+                        double tga = G1D_4_X[iy];
+                        double w_duffy = wx * G1D_4_W[iy] * (1.0 + sga) * (1.0 / 48.0) * jac_j;
+                        double sgg = fs + fp * ((1.0 - tga) * s1 + (1.0 + tga) * s2);
+                        double tgg = fs + fp * ((1.0 - tga) * t1 + (1.0 + tga) * t2);
+                        dvec3 y = tri_pt(v0, v1, v2, sgg, tgg);
+                        dvec3 diff = y - x;
+                        double r = sqrt(dot(diff, diff));
+                        double inv_r = 1.0 / r;
+                        dvec2 zg = cexp_i_f64(k * r) * (w_duffy * inv_r * INV_4PI);
+                        dvec2 dg = cmul(zg, dvec2(-inv_r, k));
+                        double dr_dny = dot(diff, ny) * inv_r;
+                        h += dg * dr_dny;
+                        e += zg * (k2 * nx_ny);
+                        if (!rigid_only) {
+                            g += zg;
+                            hp += dg * (-dot(diff, nx) * inv_r);
+                        }
+                    }
+                }
+            }
+        }
+        if (rigid_only) {
+            m_ij = h + dvec2(-e.y * beta_im, e.x * beta_im);
+        }
+    } else {
+        vec3 st[20];
+        st[0] = vec3(0.0, 0.0, 1.0);
+        int sp = 1;
+        double sqrt_area = sqrt(area_j);
+        double d_dot_ny = dot(ej.centroid_pad.xyz - x, ny);
+
+        while (sp > 0) {
+            sp--;
+            vec3 sub = st[sp];
+            double s_orig = double(sub.x);
+            double t_orig = double(sub.y);
+            double fase = double(sub.z);
+            double sc = abs(fase);
+
+            double s_c = s_orig + fase * (1.0 / 3.0);
+            double t_c = t_orig + fase * (1.0 / 3.0);
+            dvec3 center = tri_pt(v0, v1, v2, s_c, t_c);
+            double dist = sqrt(dot(center - x, center - x));
+            double ratdis = dist / (sqrt_area * sc);
+
+            if (ratdis < 1.3 && sp + 4 <= 20 && sc > 0.015625) {
+                float hf = sub.z * 0.5;
+                st[sp++] = vec3(sub.x + hf, sub.y,      hf);
+                st[sp++] = vec3(sub.x,      sub.y + hf, hf);
+                st[sp++] = vec3(sub.x,      sub.y,      hf);
+                st[sp++] = vec3(sub.x + hf, sub.y + hf, -hf);
+            } else {
+                double fase2 = fase * fase;
+                int order = select_order(ratdis);
+
+                if (rigid_only) {
+                    if (order == 2) {
+                        for (int gp = 0; gp < 4; ++gp) {
+                            double s = s_orig + TR4_S[gp] * fase;
+                            double t = t_orig + TR4_T[gp] * fase;
+                            double wga = TR4_W[gp] * fase2 * jac_j;
+                            eval_gp_rigid(x, nx, tri_pt(v0, v1, v2, s, t), d_dot_ny, nx_ny, wga, k, beta_im, m_ij);
+                        }
+                    } else if (order == 3) {
+                        for (int gp = 0; gp < 7; ++gp) {
+                            double s = s_orig + TR7_S[gp] * fase;
+                            double t = t_orig + TR7_T[gp] * fase;
+                            double wga = TR7_W[gp] * fase2 * jac_j;
+                            eval_gp_rigid(x, nx, tri_pt(v0, v1, v2, s, t), d_dot_ny, nx_ny, wga, k, beta_im, m_ij);
+                        }
+                    } else {
+                        for (int gp = 0; gp < 13; ++gp) {
+                            double s = s_orig + TR13_S[gp] * fase;
+                            double t = t_orig + TR13_T[gp] * fase;
+                            double wga = TR13_W[gp] * fase2 * jac_j;
+                            eval_gp_rigid(x, nx, tri_pt(v0, v1, v2, s, t), d_dot_ny, nx_ny, wga, k, beta_im, m_ij);
+                        }
+                    }
+                } else {
+                    if (order == 2) {
+                        for (int gp = 0; gp < 4; ++gp) {
+                            double s = s_orig + TR4_S[gp] * fase;
+                            double t = t_orig + TR4_T[gp] * fase;
+                            double wga = TR4_W[gp] * fase2 * jac_j;
+                            eval_gp(x, nx, tri_pt(v0, v1, v2, s, t), d_dot_ny, nx_ny, wga, k, k2, g, h, hp, e);
+                        }
+                    } else if (order == 3) {
+                        for (int gp = 0; gp < 7; ++gp) {
+                            double s = s_orig + TR7_S[gp] * fase;
+                            double t = t_orig + TR7_T[gp] * fase;
+                            double wga = TR7_W[gp] * fase2 * jac_j;
+                            eval_gp(x, nx, tri_pt(v0, v1, v2, s, t), d_dot_ny, nx_ny, wga, k, k2, g, h, hp, e);
+                        }
+                    } else {
+                        for (int gp = 0; gp < 13; ++gp) {
+                            double s = s_orig + TR13_S[gp] * fase;
+                            double t = t_orig + TR13_T[gp] * fase;
+                            double wga = TR13_W[gp] * fase2 * jac_j;
+                            eval_gp(x, nx, tri_pt(v0, v1, v2, s, t), d_dot_ny, nx_ny, wga, k, k2, g, h, hp, e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!rigid_only) {
+        if (bc_j.z < 0.5) {
+            m_ij = h + dvec2(-e.y * beta_im, e.x * beta_im);
+            if (bc_j.z < -0.5) {
+                dvec2 gp = g + dvec2(-hp.y * beta_im, hp.x * beta_im);
+                m_ij += cmul(gp, bc_j.xy);
+            }
+        } else {
+            m_ij = -(g + dvec2(-hp.y * beta_im, hp.x * beta_im));
+        }
+    }
+
+    if (i == j) {
+        dvec4 bc_i = bcs[i].adm_kind;
+        if (bc_i.z < 0.5) {
+            dvec2 free_term = dvec2(-0.5, 0.0);
+            if (bc_i.z < -0.5) {
+                free_term += dvec2(-bc_i.y * beta_im * 0.5, bc_i.x * beta_im * 0.5);
+            }
+            m_ij += free_term;
+        } else {
+            m_ij -= dvec2(0.0, 0.5 * beta_im);
+        }
+    }
+
+    out_vals[p] = m_ij;
+    out_vals_f32[p] = vec2(m_ij);
+}

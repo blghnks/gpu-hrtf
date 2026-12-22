@@ -1,0 +1,162 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 64) in;
+
+struct ElemGeomF64 {
+    dvec4 v0_area;
+    dvec4 v1_jac;
+    dvec4 v2_thresh2;
+    dvec4 centroid_pad;
+    dvec4 normal_pad;
+};
+
+struct ElemBcF64 {
+    dvec4 adm_kind;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF64 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer BcBuf {
+    ElemBcF64 bcs[];
+};
+
+layout(std430, binding = 2) readonly buffer InVecBuf {
+    dvec2 x_in[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutVecBuf {
+    dvec2 y_out[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_rhs;
+    uint block_size;
+    uint pad;
+    double k;
+    double beta_im;
+} pc;
+
+const double INV_4PI = 0.07957747154594766788;
+const double INV_HALF_PI = 0.63661977236758134308;
+const double HALF_PI_HI = 1.57079632679489655800;
+const double HALF_PI_LO = 6.12323399573676603587e-17;
+
+dvec2 cmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+dvec2 cexp_i(double angle) {
+    double n = floor(angle * INV_HALF_PI + 0.5);
+    double r = (angle - n * HALF_PI_HI) - n * HALF_PI_LO;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+        + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7
+        + r2 * (2.0876756987868100e-9 - 1.1470745597729725e-11 * r2))))));
+    double s = r * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+        + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6
+        + r2 * (-2.5052108385441720e-8 + r2 * (1.6059043836821613e-10
+        - 7.6471637318198165e-13 * r2)))))));
+    int q = int(mod(n, 4.0));
+    if (q < 0) q += 4;
+    if (q == 0) return dvec2(c, s);
+    if (q == 1) return dvec2(-s, c);
+    if (q == 2) return dvec2(-c, -s);
+    return dvec2(s, -c);
+}
+
+dvec2 eval_point_kernel(
+    dvec3 xi, dvec3 ni, dvec3 y, dvec3 nj, double w3, double k, double k2, double beta_im, dvec4 bc
+) {
+    dvec3 diff = y - xi;
+    double r = sqrt(dot(diff, diff));
+    double inv_r = 1.0 / r;
+    dvec3 u = diff * inv_r;
+    double scale = w3 * inv_r * INV_4PI;
+    dvec2 zg = cexp_i(k * r) * scale;
+    dvec2 dg = cmul(zg, dvec2(-inv_r, k));
+
+    double dr_dny = dot(u, nj);
+    double dr_dnx = -dot(u, ni);
+
+    if (bc.z < 0.5) {
+        dvec2 zhh = dg * dr_dny;
+        double rq = dr_dny * dr_dnx;
+        double nx_ny = dot(ni, nj);
+        double inv_r2 = inv_r * inv_r;
+        dvec2 ze = cmul(
+            zg,
+            dvec2((3.0 * inv_r2 - k2) * rq + nx_ny * inv_r2,
+                  -k * inv_r * (3.0 * rq + nx_ny))
+        );
+        dvec2 m = zhh + dvec2(-ze.y * beta_im, ze.x * beta_im);
+        if (bc.z < -0.5) {
+            dvec2 zht = dg * dr_dnx;
+            dvec2 gp = zg + dvec2(-zht.y * beta_im, zht.x * beta_im);
+            m += cmul(gp, bc.xy);
+        }
+        return m;
+    } else {
+        dvec2 zht = dg * dr_dnx;
+        return -(zg + dvec2(-zht.y * beta_im, zht.x * beta_im));
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.n) {
+        return;
+    }
+    uint my_block = gid / pc.block_size;
+
+    dvec3 xi = geom[gid].centroid_pad.xyz;
+    dvec3 ni = geom[gid].normal_pad.xyz;
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+    double k = pc.k;
+    double k2 = k * k;
+    double beta_im = pc.beta_im;
+
+    for (uint j = 0u; j < pc.n; ++j) {
+        if ((j / pc.block_size) == my_block) {
+            continue;
+        }
+        ElemGeomF64 ej = geom[j];
+        dvec3 diff_c = ej.centroid_pad.xyz - xi;
+        double r2_c = dot(diff_c, diff_c);
+        double thresh2 = ej.v2_thresh2.w;
+        if (r2_c >= thresh2) {
+            double w3 = ej.v0_area.w / 3.0;
+            dvec3 nj = ej.normal_pad.xyz;
+            dvec4 bc = bcs[j].adm_kind;
+            dvec2 m_ij;
+            if (k2 * w3 < 0.015 && r2_c >= 6.0 * thresh2) {
+                m_ij = eval_point_kernel(xi, ni, ej.centroid_pad.xyz, nj, ej.v0_area.w, k, k2, beta_im, bc);
+            } else {
+                dvec3 v0 = ej.v0_area.xyz;
+                dvec3 v1 = ej.v1_jac.xyz;
+                dvec3 v2 = ej.v2_thresh2.xyz;
+                dvec3 q0 = (4.0 * v0 + v1 + v2) * (1.0 / 6.0);
+                dvec3 q1 = (v0 + 4.0 * v1 + v2) * (1.0 / 6.0);
+                dvec3 q2 = (v0 + v1 + 4.0 * v2) * (1.0 / 6.0);
+                m_ij = eval_point_kernel(xi, ni, q0, nj, w3, k, k2, beta_im, bc)
+                     + eval_point_kernel(xi, ni, q1, nj, w3, k, k2, beta_im, bc)
+                     + eval_point_kernel(xi, ni, q2, nj, w3, k, k2, beta_im, bc);
+            }
+
+            acc0 += cmul(m_ij, x_in[j]);
+            if (pc.num_rhs > 1u) {
+                acc1 += cmul(m_ij, x_in[pc.n + j]);
+            }
+        }
+    }
+
+    y_out[gid] = acc0;
+    if (pc.num_rhs > 1u) {
+        y_out[pc.n + gid] = acc1;
+    }
+}

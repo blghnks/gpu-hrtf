@@ -1,0 +1,141 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 64) in;
+
+struct NodeInfo {
+    uvec4 ranges;
+    uvec4 parent_pad;
+};
+
+struct InterpTap {
+    uint src;
+    uint phi_flip;
+    double weight;
+};
+
+layout(std430, binding = 0) readonly buffer InTmpBuf {
+    dvec2 tmp_in[];
+};
+
+layout(std430, binding = 1) readonly buffer RowPtrBuf {
+    uint row_ptr[];
+};
+
+layout(std430, binding = 2) readonly buffer TapBuf {
+    InterpTap taps[];
+};
+
+layout(std430, binding = 3) readonly buffer ParentCenterBuf {
+    dvec4 parent_centers[];
+};
+
+layout(std430, binding = 4) readonly buffer ParentInfoBuf {
+    NodeInfo parent_info[];
+};
+
+layout(std430, binding = 5) readonly buffer ChildCenterBuf {
+    dvec4 child_centers[];
+};
+
+layout(std430, binding = 6) readonly buffer FineDirBuf {
+    dvec4 fine_dirs[];
+};
+
+layout(std430, binding = 7) writeonly buffer OutParentMultBuf {
+    dvec2 m_parent[];
+};
+
+layout(push_constant) uniform Params {
+    uint num_parents;
+    uint num_children;
+    uint n_theta_c;
+    uint n_theta_f;
+    uint n_phi_f;
+    uint num_rhs;
+    double k;
+} pc;
+
+const double INV_HALF_PI = 0.63661977236758134308;
+const double HALF_PI_HI = 1.57079632679489655800;
+const double HALF_PI_LO = 6.12323399573676603587e-17;
+
+dvec2 cmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+dvec2 cexp_i(double angle) {
+    double n = floor(angle * INV_HALF_PI + 0.5);
+    double r = (angle - n * HALF_PI_HI) - n * HALF_PI_LO;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+        + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7
+        + r2 * (2.0876756987868100e-9 - 1.1470745597729725e-11 * r2))))));
+    double s = r * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+        + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6
+        + r2 * (-2.5052108385441720e-8 + r2 * (1.6059043836821613e-10
+        - 7.6471637318198165e-13 * r2)))))));
+    int q = int(mod(n, 4.0));
+    if (q < 0) q += 4;
+    if (q == 0) return dvec2(c, s);
+    if (q == 1) return dvec2(-s, c);
+    if (q == 2) return dvec2(-c, -s);
+    return dvec2(s, -c);
+}
+
+void main() {
+    uint p_id = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    uint k_f = pc.n_theta_f * pc.n_phi_f;
+    if (p_id >= pc.num_parents || m >= k_f) {
+        return;
+    }
+
+    uint pf = m / pc.n_phi_f;
+    uint qf = m - pf * pc.n_phi_f;
+    uint half_phi = pc.n_phi_f >> 1u;
+    uint qf_flip = (qf + half_phi) % pc.n_phi_f;
+
+    uint t_start = row_ptr[pf];
+    uint t_end = row_ptr[pf + 1u];
+
+    dvec3 s_dir = fine_dirs[m].xyz;
+    dvec3 p_center = parent_centers[p_id].xyz;
+    uvec4 rng = parent_info[p_id].ranges;
+    uint c_start = rng.z;
+    uint c_end = c_start + rng.w;
+    uint mid_stride = pc.n_theta_c * pc.n_phi_f;
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+
+    for (uint c = c_start; c < c_end; ++c) {
+        dvec3 delta = child_centers[c].xyz - p_center;
+        dvec2 shift = cexp_i(pc.k * dot(s_dir, delta));
+
+        uint base0 = c * mid_stride;
+        uint base1 = (pc.num_children + c) * mid_stride;
+        dvec2 val0 = dvec2(0.0);
+        dvec2 val1 = dvec2(0.0);
+
+        for (uint t = t_start; t < t_end; ++t) {
+            InterpTap tap = taps[t];
+            uint q_idx = (tap.phi_flip != 0u) ? qf_flip : qf;
+            uint off = tap.src * pc.n_phi_f + q_idx;
+            val0 += tmp_in[base0 + off] * tap.weight;
+            if (pc.num_rhs > 1u) {
+                val1 += tmp_in[base1 + off] * tap.weight;
+            }
+        }
+
+        acc0 += cmul(shift, val0);
+        if (pc.num_rhs > 1u) {
+            acc1 += cmul(shift, val1);
+        }
+    }
+
+    m_parent[p_id * k_f + m] = acc0;
+    if (pc.num_rhs > 1u) {
+        m_parent[(pc.num_parents + p_id) * k_f + m] = acc1;
+    }
+}

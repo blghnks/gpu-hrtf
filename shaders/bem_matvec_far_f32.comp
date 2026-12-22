@@ -1,0 +1,490 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Pass 2b (Lean Flat M2P + Direct Fallback):
+// Dedicated ultra-lean shader (~5.5 KB LDS, low register count -> maximum wave occupancy!).
+// When pc.accum_y != 0, accumulates into y_out produced by Pass 2a (far_m2l_l2p_f32).
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SPEC_NUM_RHS = 1u;
+layout(constant_id = 1) const uint SPEC_ALL_RIGID = 1u;
+
+struct ElemGeomF32 {
+    vec4 centroid_w3;    // xyz = centroid, w = area / (12*pi)
+    vec4 normal_thresh2; // xyz = normal,   w = thresh_sq
+    vec4 q0_pad;         // xyz = q0 - centroid
+    vec4 q1_pad;         // xyz = q1 - centroid
+};
+
+struct ElemBcF32 {
+    vec4 adm_kind;
+};
+
+struct ClusterInfoF32 {
+    vec4 center_radius;
+    vec4 thresh2_w3_meta;
+    vec4 ax0;
+    vec4 ax1;
+    vec4 ax2;
+    vec4 nodes[14];
+};
+
+struct DipoleNodeF32 {
+    vec4 q_re;
+    vec4 q_im;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF32 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer BcBuf {
+    ElemBcF32 bcs[];
+};
+
+layout(std430, binding = 2) readonly buffer InVecBuf {
+    dvec2 x_in[];
+};
+
+layout(std430, binding = 3) buffer OutVecBuf {
+    dvec2 y_out[];
+};
+
+layout(std430, binding = 4) readonly buffer ClusterInfoBuf {
+    ClusterInfoF32 clusters[];
+};
+
+layout(std430, binding = 5) readonly buffer QDirBuf {
+    DipoleNodeF32 q_dir[];
+};
+
+layout(std430, binding = 6) readonly buffer TgtCompPtrBuf {
+    uint tgt_comp_ptr[];
+};
+
+layout(std430, binding = 7) readonly buffer TgtCompListBuf {
+    uvec2 tgt_comp_list[]; // x = cluster_idx, y = p2m_job_id
+};
+
+layout(std430, binding = 8) readonly buffer TgtDirPtrBuf {
+    uint tgt_dir_ptr[];
+};
+
+layout(std430, binding = 9) readonly buffer TgtDirListBuf {
+    uvec4 tgt_dir_list[]; // x = cluster_idx, y = elem_start, z = count, w = overlaps (0/1)
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_rhs;
+    uint block_size;
+    uint q_rhs_stride;
+    float k;
+    float beta_im;
+    uint accum_y;
+} pc;
+
+shared vec4 s_c_w3[64];
+shared vec4 s_norm_thresh2[64];
+shared vec3 s_d0[64];
+shared vec3 s_d1[64];
+shared vec4 s_bc[64];
+shared vec2 s_x0[64];
+shared vec2 s_x1[64];
+
+shared vec4 s_node[56];
+shared vec4 s_Q0_re[56];
+shared vec4 s_Q0_im[56];
+shared vec4 s_Q1_re[56];
+shared vec4 s_Q1_im[56];
+
+const float THRESH_K2_W3_1PT = 0.0011936620731892151;
+const float THRESH_K2_W3_FF  = 0.13;
+const float FRESNEL_COEFF    = 2500.0;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+vec2 eval_point_rigid_unit(
+    vec3 diff, float r2, vec3 ni, float d_dot_nj, float nx_ny, float k, float beta_im, out float inv_r_out
+) {
+    float inv_r = inversesqrt(r2);
+    inv_r_out = inv_r;
+    float kr = k * (r2 * inv_r);
+    float c = cos(kr);
+    float s = sin(kr);
+    float inv_r2 = inv_r * inv_r;
+    float dr_dny = d_dot_nj * inv_r;
+    float rq = (-dot(diff, ni)) * d_dot_nj * inv_r2;
+    float t = fma(3.0, rq, nx_ny);
+    float a = inv_r2 * (t - dr_dny);
+    float b = inv_r * fma(k, dr_dny - rq, (beta_im * inv_r2) * t);
+    return vec2(fma(c, a, -s * b), fma(c, b, s * a));
+}
+
+vec2 phase_factor_3pt(vec3 dc, float k_inv_r, vec3 d0, vec3 d1) {
+    float p0 = dot(dc, d0) * k_inv_r;
+    float p1 = dot(dc, d1) * k_inv_r;
+    float S = fma(p0, p0, fma(p0, p1, p1 * p1));
+    float P = p0 * p1 * (p0 + p1);
+    float re = fma(-S, fma(-S, fma(-S, 9.25925926e-4, 2.77777778e-2), 3.33333333e-1), 1.0)
+             - 1.38888889e-3 * (P * P);
+    float im = P * fma(-S, fma(-S, 4.62962963e-4, 1.38888889e-2), 1.66666667e-1);
+    return vec2(re, im);
+}
+
+vec2 eval_point_general_unit(
+    vec3 diff, float r2, vec3 ni, float d_dot_nj, float nx_ny, float k, float k2, float beta_im, vec4 bc
+) {
+    float inv_r = inversesqrt(r2);
+    float kr = k * (r2 * inv_r);
+    vec2 zg = vec2(cos(kr) * inv_r, sin(kr) * inv_r);
+    vec2 dg = cmul(zg, vec2(-inv_r, k));
+    float dr_dny = d_dot_nj * inv_r;
+    float dr_dnx = -dot(diff, ni) * inv_r;
+
+    if (bc.z < 0.5) {
+        vec2 zhh = dg * dr_dny;
+        float rq = dr_dny * dr_dnx;
+        float inv_r2 = inv_r * inv_r;
+        vec2 ze = cmul(
+            zg,
+            vec2((3.0 * inv_r2 - k2) * rq + nx_ny * inv_r2,
+                 -k * inv_r * (3.0 * rq + nx_ny))
+        );
+        vec2 m = zhh + vec2(-ze.y * beta_im, ze.x * beta_im);
+        if (bc.z < -0.5) {
+            vec2 zht = dg * dr_dnx;
+            vec2 gp = zg + vec2(-zht.y * beta_im, zht.x * beta_im);
+            m += cmul(gp, bc.xy);
+        }
+        return m;
+    } else {
+        vec2 zht = dg * dr_dnx;
+        return -(zg + vec2(-zht.y * beta_im, zht.x * beta_im));
+    }
+}
+
+void eval_direct_range(
+    uint lid, uint gid, bool valid, vec3 xi, vec3 ni, vec3 cT, float rT,
+    uint tile, uint count, vec4 src_cr, vec4 src_meta, bool tile_overlaps,
+    float k, float k2, float beta_im,
+    inout dvec2 acc0, inout dvec2 acc1
+) {
+    float tile_max_th2 = src_meta.x;
+    float tile_max_k2w3 = k2 * src_meta.y;
+    float wg_dist = length(src_cr.xyz - cT) - src_cr.w - rT;
+    float wg_dmin2 = (wg_dist > 0.0) ? (wg_dist * wg_dist) : 0.0;
+    bool wg_pure_1pt = (SPEC_ALL_RIGID != 0u) && !tile_overlaps
+                    && (tile_max_k2w3 < THRESH_K2_W3_1PT)
+                    && (wg_dmin2 >= 6.0 * tile_max_th2);
+    bool wg_pure_ff  = (SPEC_ALL_RIGID != 0u) && !tile_overlaps && !wg_pure_1pt
+                    && (tile_max_k2w3 < THRESH_K2_W3_FF)
+                    && (wg_dmin2 >= max(16.0, FRESNEL_COEFF * tile_max_k2w3) * tile_max_th2);
+
+    if (lid < count) {
+        uint j_idx = tile + lid;
+        vec4 cw = geom[j_idx].centroid_w3;
+        s_c_w3[lid] = cw;
+        s_norm_thresh2[lid] = geom[j_idx].normal_thresh2;
+        if (!wg_pure_1pt) {
+            s_d0[lid] = geom[j_idx].q0_pad.xyz;
+            s_d1[lid] = geom[j_idx].q1_pad.xyz;
+        }
+        if (SPEC_ALL_RIGID == 0u) {
+            s_bc[lid] = bcs[j_idx].adm_kind;
+        }
+        s_x0[lid] = vec2(x_in[j_idx]) * cw.w;
+        if (SPEC_NUM_RHS > 1u) {
+            s_x1[lid] = vec2(x_in[pc.n + j_idx]) * cw.w;
+        }
+    }
+    barrier();
+
+    vec2 t0 = vec2(0.0);
+    vec2 t1 = vec2(0.0);
+
+    bool do_1pt = wg_pure_1pt;
+    bool do_ff = wg_pure_ff;
+    if (!do_1pt && !do_ff && SPEC_ALL_RIGID != 0u && !tile_overlaps) {
+        float dist_min = length(src_cr.xyz - xi) - src_cr.w;
+        float dmin2 = (dist_min > 0.0) ? (dist_min * dist_min) : 0.0;
+        if (tile_max_k2w3 < THRESH_K2_W3_1PT && subgroupAll(!valid || dmin2 >= 6.0 * tile_max_th2)) {
+            do_1pt = true;
+        } else if (tile_max_k2w3 < THRESH_K2_W3_FF
+            && subgroupAll(!valid || dmin2 >= max(16.0, FRESNEL_COEFF * tile_max_k2w3) * tile_max_th2))
+        {
+            do_ff = true;
+        }
+    }
+
+    if (do_1pt) {
+        if (valid) {
+            for (uint j = 0u; j < count; ++j) {
+                vec3 dc = s_c_w3[j].xyz - xi;
+                vec3 nj = s_norm_thresh2[j].xyz;
+                float inv_r;
+                vec2 m_ij = eval_point_rigid_unit(dc, dot(dc, dc), ni, dot(dc, nj), dot(ni, nj), k, beta_im, inv_r);
+                t0 += cmul(m_ij, s_x0[j]);
+                if (SPEC_NUM_RHS > 1u) {
+                    t1 += cmul(m_ij, s_x1[j]);
+                }
+            }
+            acc0 += dvec2(t0) * 3.0;
+            if (SPEC_NUM_RHS > 1u) {
+                acc1 += dvec2(t1) * 3.0;
+            }
+        }
+    } else if (do_ff) {
+        if (valid) {
+            for (uint j = 0u; j < count; ++j) {
+                vec3 dc = s_c_w3[j].xyz - xi;
+                vec3 nj = s_norm_thresh2[j].xyz;
+                float inv_r;
+                vec2 mc = eval_point_rigid_unit(dc, dot(dc, dc), ni, dot(dc, nj), dot(ni, nj), k, beta_im, inv_r);
+                vec2 ff = phase_factor_3pt(dc, k * inv_r, s_d0[j], s_d1[j]);
+                vec2 m_ij = cmul(mc, ff);
+                t0 += cmul(m_ij, s_x0[j]);
+                if (SPEC_NUM_RHS > 1u) {
+                    t1 += cmul(m_ij, s_x1[j]);
+                }
+            }
+            acc0 += dvec2(t0) * 3.0;
+            if (SPEC_NUM_RHS > 1u) {
+                acc1 += dvec2(t1) * 3.0;
+            }
+        }
+    } else {
+        uint b_start = (gid / pc.block_size) * pc.block_size;
+        uint b_end = b_start + pc.block_size;
+
+        for (uint j = 0u; j < count; ++j) {
+            vec4 cw = s_c_w3[j];
+            vec4 nt = s_norm_thresh2[j];
+            vec3 cj = cw.xyz;
+            float w3 = cw.w;
+            float thresh2 = nt.w;
+
+            vec3 dc = cj - xi;
+            float r2_c = dot(dc, dc);
+            bool ok = valid && (r2_c >= thresh2);
+            if (tile_overlaps) {
+                uint j_glob = tile + j;
+                if (j_glob >= b_start && j_glob < b_end) {
+                    ok = false;
+                }
+            }
+            if (!subgroupAny(ok)) {
+                continue;
+            }
+
+            vec3 nj = nt.xyz;
+            float dnj = dot(dc, nj);
+            float nx_ny = dot(ni, nj);
+            float thresh6 = 6.0 * thresh2;
+            float k2w3 = k2 * w3;
+            bool allow_1pt = (k2w3 < THRESH_K2_W3_1PT);
+            float thresh_ff = max(16.0, FRESNEL_COEFF * k2w3) * thresh2;
+            vec2 m_ij = vec2(0.0);
+
+            if (SPEC_ALL_RIGID != 0u) {
+                if (allow_1pt && subgroupAll(!ok || r2_c >= thresh6)) {
+                    if (ok) {
+                        float inv_r;
+                        m_ij = 3.0 * eval_point_rigid_unit(dc, r2_c, ni, dnj, nx_ny, k, beta_im, inv_r);
+                    }
+                } else if (k2w3 < THRESH_K2_W3_FF && subgroupAll(!ok || r2_c >= thresh_ff)) {
+                    vec3 d0 = s_d0[j];
+                    vec3 d1 = s_d1[j];
+                    if (ok) {
+                        float inv_r;
+                        vec2 mc = eval_point_rigid_unit(dc, r2_c, ni, dnj, nx_ny, k, beta_im, inv_r);
+                        vec2 ff = phase_factor_3pt(dc, k * inv_r, d0, d1);
+                        m_ij = 3.0 * cmul(mc, ff);
+                    }
+                } else {
+                    vec3 d0 = s_d0[j];
+                    vec3 d1 = s_d1[j];
+                    if (ok) {
+                        float inv_r;
+                        if (allow_1pt && r2_c >= thresh6) {
+                            m_ij = 3.0 * eval_point_rigid_unit(dc, r2_c, ni, dnj, nx_ny, k, beta_im, inv_r);
+                        } else {
+                            vec3 d = dc + d0;
+                            m_ij = eval_point_rigid_unit(d, dot(d, d), ni, dnj, nx_ny, k, beta_im, inv_r);
+                            d = dc + d1;
+                            m_ij += eval_point_rigid_unit(d, dot(d, d), ni, dnj, nx_ny, k, beta_im, inv_r);
+                            d = dc - d0 - d1;
+                            m_ij += eval_point_rigid_unit(d, dot(d, d), ni, dnj, nx_ny, k, beta_im, inv_r);
+                        }
+                    }
+                }
+            } else {
+                vec4 bc = s_bc[j];
+                if (allow_1pt && subgroupAll(!ok || r2_c >= thresh6)) {
+                    if (ok) {
+                        m_ij = 3.0 * eval_point_general_unit(dc, r2_c, ni, dnj, nx_ny, k, k2, beta_im, bc);
+                    }
+                } else {
+                    vec3 d0 = s_d0[j];
+                    vec3 d1 = s_d1[j];
+                    if (ok) {
+                        if (allow_1pt && r2_c >= thresh6) {
+                            m_ij = 3.0 * eval_point_general_unit(dc, r2_c, ni, dnj, nx_ny, k, k2, beta_im, bc);
+                        } else {
+                            vec3 d = dc + d0;
+                            m_ij = eval_point_general_unit(d, dot(d, d), ni, dnj, nx_ny, k, k2, beta_im, bc);
+                            d = dc + d1;
+                            m_ij += eval_point_general_unit(d, dot(d, d), ni, dnj, nx_ny, k, k2, beta_im, bc);
+                            d = dc - d0 - d1;
+                            m_ij += eval_point_general_unit(d, dot(d, d), ni, dnj, nx_ny, k, k2, beta_im, bc);
+                        }
+                    }
+                }
+            }
+
+            if (ok) {
+                t0 += cmul(m_ij, s_x0[j]);
+                if (SPEC_NUM_RHS > 1u) {
+                    t1 += cmul(m_ij, s_x1[j]);
+                }
+            }
+        }
+        if (valid) {
+            acc0 += dvec2(t0);
+            if (SPEC_NUM_RHS > 1u) {
+                acc1 += dvec2(t1);
+            }
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint wid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base_gid = wid << 6u;
+    uint gid = base_gid + lid;
+    bool valid = gid < pc.n;
+
+    vec4 tgt_cr = clusters[wid].center_radius;
+    vec3 cT = tgt_cr.xyz;
+    float rT = tgt_cr.w;
+
+    vec3 xi = valid ? geom[gid].centroid_w3.xyz : vec3(0.0);
+    vec3 ni = valid ? geom[gid].normal_thresh2.xyz : vec3(0.0);
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+    float k = pc.k;
+    float k2 = k * k;
+    float beta_im = pc.beta_im;
+
+    if (SPEC_ALL_RIGID != 0u) {
+        // Loop 1: Flat M2P batched 4 clusters (56 nodes) at a time
+        uint comp_start = tgt_comp_ptr[wid];
+        uint comp_end = tgt_comp_ptr[wid + 1u];
+        uint sub_c = lid / 14u;
+        uint sub_m = lid - sub_c * 14u;
+
+        for (uint p = comp_start; p < comp_end; p += 4u) {
+            uint batch = min(4u, comp_end - p);
+            uint n_nodes = batch * 14u;
+            if (lid < n_nodes) {
+                uvec2 entry = tgt_comp_list[p + sub_c];
+                s_node[lid] = clusters[entry.x].nodes[sub_m];
+                uint q_idx = entry.y * 14u + sub_m;
+                DipoleNodeF32 dn0 = q_dir[q_idx];
+                s_Q0_re[lid] = dn0.q_re;
+                s_Q0_im[lid] = dn0.q_im;
+                if (SPEC_NUM_RHS > 1u) {
+                    DipoleNodeF32 dn1 = q_dir[pc.q_rhs_stride + q_idx];
+                    s_Q1_re[lid] = dn1.q_re;
+                    s_Q1_im[lid] = dn1.q_im;
+                }
+            }
+            barrier();
+
+            if (valid) {
+                vec2 t0 = vec2(0.0);
+                vec2 t1 = vec2(0.0);
+                for (uint m = 0u; m < n_nodes; ++m) {
+                    vec3 dc = s_node[m].xyz - xi;
+                    float r2 = dot(dc, dc);
+                    float inv_r = inversesqrt(r2);
+                    float r = r2 * inv_r;
+                    float kr = k * r;
+                    float inv_r2 = inv_r * inv_r;
+                    vec2 eikr_r2 = vec2(cos(kr), sin(kr)) * inv_r2;
+                    float alpha = -dot(dc, ni) * inv_r;
+                    float three_a = 3.0 * alpha;
+                    float bi_r = beta_im * inv_r;
+                    vec2 cd = vec2(three_a - 1.0, fma(kr, 1.0 - alpha, bi_r * three_a)) * inv_r;
+                    vec2 cn = vec2(1.0, bi_r);
+
+                    vec3 qr0 = s_Q0_re[m].xyz;
+                    vec3 qi0 = s_Q0_im[m].xyz;
+                    vec2 dq0 = vec2(dot(dc, qr0), dot(dc, qi0));
+                    vec2 nq0 = vec2(dot(ni, qr0), dot(ni, qi0));
+                    t0 += cmul(eikr_r2, cmul(cd, dq0) + cmul(cn, nq0));
+
+                    if (SPEC_NUM_RHS > 1u) {
+                        vec3 qr1 = s_Q1_re[m].xyz;
+                        vec3 qi1 = s_Q1_im[m].xyz;
+                        vec2 dq1 = vec2(dot(dc, qr1), dot(dc, qi1));
+                        vec2 nq1 = vec2(dot(ni, qr1), dot(ni, qi1));
+                        t1 += cmul(eikr_r2, cmul(cd, dq1) + cmul(cn, nq1));
+                    }
+                }
+                acc0 += dvec2(t0);
+                if (SPEC_NUM_RHS > 1u) {
+                    acc1 += dvec2(t1);
+                }
+            }
+            barrier();
+        }
+
+        // Loop 2: Direct near/mid tiles
+        uint dir_start = tgt_dir_ptr[wid];
+        uint dir_end = tgt_dir_ptr[wid + 1u];
+        for (uint p = dir_start; p < dir_end; ++p) {
+            uvec4 de = tgt_dir_list[p];
+            eval_direct_range(
+                lid, gid, valid, xi, ni, cT, rT,
+                de.y, de.z,
+                clusters[de.x].center_radius, clusters[de.x].thresh2_w3_meta,
+                de.w != 0u, k, k2, beta_im, acc0, acc1
+            );
+        }
+    } else {
+        uint num_t64 = (pc.n + 63u) >> 6u;
+        uint b_start_wg = (base_gid / pc.block_size) * pc.block_size;
+        uint b_end_wg = ((min(base_gid + 63u, pc.n - 1u)) / pc.block_size + 1u) * pc.block_size;
+        for (uint s64 = 0u; s64 < num_t64; ++s64) {
+            uint tile = s64 << 6u;
+            bool ov = (tile < b_end_wg) && (tile + 64u > b_start_wg);
+            eval_direct_range(
+                lid, gid, valid, xi, ni, cT, rT,
+                tile, min(64u, pc.n - tile),
+                clusters[s64].center_radius, clusters[s64].thresh2_w3_meta,
+                ov, k, k2, beta_im, acc0, acc1
+            );
+        }
+    }
+
+    if (valid) {
+        if (pc.accum_y != 0u) {
+            y_out[gid] += acc0;
+            if (SPEC_NUM_RHS > 1u) {
+                y_out[pc.n + gid] += acc1;
+            }
+        } else {
+            y_out[gid] = acc0;
+            if (SPEC_NUM_RHS > 1u) {
+                y_out[pc.n + gid] = acc1;
+            }
+        }
+    }
+}

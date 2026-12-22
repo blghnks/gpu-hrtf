@@ -1,0 +1,200 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer RowPtrBuf {
+    uint row_ptr[];
+};
+
+layout(std430, binding = 1) readonly buffer ColIdxBuf {
+    uint col_idx[];
+};
+
+layout(std430, binding = 2) readonly buffer NearValsBuf {
+    dvec2 near_vals[];
+};
+
+// Stored COLUMN-MAJOR in FP32: inv_blocks[bid * bs * bs + col * bs + row]
+// so block_jacobi_solve threads (row = lid) read 100% coalesced across the 32-wide wavefront!
+layout(std430, binding = 3) writeonly buffer InvBlocksBuf {
+    vec2 inv_blocks[];
+};
+
+// Per-block stability metric: upper bound on ||D_bid^{-1} E_bid||_inf (-1.0 if singular/non-finite)
+layout(std430, binding = 4) writeonly buffer BlockGammaBuf {
+    float block_gamma[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint block_size;
+} pc;
+
+shared vec2 s_a[32][33];
+shared vec2 s_inv[32][33];
+shared float s_col_norm[32];
+shared float s_off_sum[32];
+shared vec2 s_scale;
+shared uint s_piv;
+shared uint s_singular;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+vec2 cinv(vec2 z) {
+    float d = fma(z.x, z.x, z.y * z.y);
+    float inv_d = 1.0 / d;
+    return vec2(z.x * inv_d, -z.y * inv_d);
+}
+
+void main() {
+    uint bid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint bs = pc.block_size;
+    uint base = bid * bs;
+    uint count = (base < pc.n) ? min(bs, pc.n - base) : 0u;
+
+    if (lid < count) {
+        for (uint j = 0u; j < count; ++j) {
+            s_a[lid][j] = vec2(0.0);
+            s_inv[lid][j] = (j == lid) ? vec2(1.0, 0.0) : vec2(0.0);
+        }
+        uint row = base + lid;
+        uint start = row_ptr[row];
+        uint end = row_ptr[row + 1u];
+        float off_sum = 0.0;
+        for (uint p = start; p < end; ++p) {
+            uint col = col_idx[p];
+            vec2 val = vec2(near_vals[p]);
+            if (col >= base && col < base + count) {
+                s_a[lid][col - base] = val;
+            } else {
+                off_sum += length(val);
+            }
+        }
+        s_off_sum[lid] = off_sum;
+    } else if (lid < 32u) {
+        s_off_sum[lid] = 0.0;
+    }
+    if (lid == 0u) {
+        s_singular = 0u;
+    }
+    barrier();
+
+    for (uint k = 0u; k < count; ++k) {
+        if (lid >= k && lid < count) {
+            vec2 v = s_a[lid][k];
+            s_col_norm[lid] = fma(v.x, v.x, v.y * v.y);
+        }
+        barrier();
+
+        if (lid == 0u) {
+            uint best_i = k;
+            float best = s_col_norm[k];
+            for (uint i = k + 1u; i < count; ++i) {
+                float v = s_col_norm[i];
+                if (v > best) {
+                    best = v;
+                    best_i = i;
+                }
+            }
+            if (best <= 1e-24) {
+                s_singular = 1u;
+            } else {
+                s_piv = best_i;
+            }
+        }
+        barrier();
+
+        if (s_singular != 0u) {
+            break;
+        }
+
+        uint piv = s_piv;
+        if (piv != k && lid < count) {
+            vec2 ta = s_a[k][lid];
+            s_a[k][lid] = s_a[piv][lid];
+            s_a[piv][lid] = ta;
+            vec2 ti = s_inv[k][lid];
+            s_inv[k][lid] = s_inv[piv][lid];
+            s_inv[piv][lid] = ti;
+        }
+        barrier();
+
+        if (lid == 0u) {
+            s_scale = cinv(s_a[k][k]);
+        }
+        barrier();
+
+        if (lid < count) {
+            s_a[k][lid] = cmul(s_a[k][lid], s_scale);
+            s_inv[k][lid] = cmul(s_inv[k][lid], s_scale);
+        }
+        barrier();
+
+        if (lid < count && lid != k) {
+            vec2 factor = s_a[lid][k];
+            if (fma(factor.x, factor.x, factor.y * factor.y) > 0.0) {
+                for (uint j = 0u; j < count; ++j) {
+                    s_a[lid][j] -= cmul(factor, s_a[k][j]);
+                    s_inv[lid][j] -= cmul(factor, s_inv[k][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Compute exact upper bound on ||D_bid^{-1} E_bid||_inf for Block-GS stability guard
+    float row_gamma = 0.0;
+    if (lid < count && s_singular == 0u) {
+        for (uint j = 0u; j < count; ++j) {
+            row_gamma += length(s_inv[lid][j]) * s_off_sum[j];
+        }
+    }
+    s_col_norm[lid] = row_gamma;
+    barrier();
+    if (lid == 0u) {
+        if (s_singular != 0u) {
+            block_gamma[bid] = -1.0;
+        } else {
+            float mg = 0.0;
+            bool bad = false;
+            for (uint i = 0u; i < count; ++i) {
+                float v = s_col_norm[i];
+                if (isnan(v) || isinf(v)) {
+                    bad = true;
+                } else if (v > mg) {
+                    mg = v;
+                }
+            }
+            block_gamma[bid] = bad ? -1.0 : mg;
+        }
+    }
+
+    // Write out COLUMN-MAJOR: inv_blocks[bid * bs * bs + col * bs + row]
+    // Each thread lid writes row = lid across all cols j = 0..bs -> coalesced across lid!
+    if (lid < bs) {
+        uint block_base = bid * bs * bs;
+        if (lid < count) {
+            for (uint j = 0u; j < bs; ++j) {
+                vec2 val;
+                if (j < count) {
+                    if (s_singular != 0u) {
+                        val = (j == lid) ? vec2(1.0, 0.0) : vec2(0.0);
+                    } else {
+                        val = s_inv[lid][j];
+                    }
+                } else {
+                    val = vec2(0.0);
+                }
+                inv_blocks[block_base + j * bs + lid] = val;
+            }
+        } else {
+            for (uint j = 0u; j < bs; ++j) {
+                inv_blocks[block_base + j * bs + lid] = vec2(0.0);
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "hrtf-sofa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hrtf-core = { path = "../hrtf-core" }
+netcdf.workspace = true
+num-complex.workspace = true
+rustfft.workspace = true
+thiserror.workspace = true

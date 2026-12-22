@@ -1,0 +1,398 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Dedicated Pass 2a (Directional M2L + L2P):
+// Lean standalone shader (~4.8 KB LDS for 1 RHS) so M2L+L2P AND M2P/Direct each achieve
+// maximum wave occupancy with zero register pressure interference!
+// Writes initial y_out[gid] = acc (subsequent M2P+Direct pass accumulates into y_out).
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SPEC_NUM_RHS = 1u;
+
+struct ElemGeomF32 {
+    vec4 centroid_w3;
+    vec4 normal_thresh2;
+    vec4 q0_pad;
+    vec4 q1_pad;
+};
+
+struct ClusterInfoF32 {
+    vec4 center_radius;
+    vec4 thresh2_w3_meta;
+    vec4 ax0;
+    vec4 ax1;
+    vec4 ax2;
+    vec4 nodes[14];
+};
+
+struct DipoleNodeF32 {
+    vec4 q_re;
+    vec4 q_im;
+};
+
+struct TgtM2lBinF32 {
+    vec4 dir_invd;   // xyz = avg unit direction (cT -> cS), w = avg 1/D
+    uint list_start; // start index in tgt_m2l_list
+    uint list_count; // number of compressed source clusters in this bin
+    uint pad0;
+    uint pad1;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF32 geom[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutVecBuf {
+    dvec2 y_out[];
+};
+
+layout(std430, binding = 2) readonly buffer ClusterInfoBuf {
+    ClusterInfoF32 clusters[];
+};
+
+layout(std430, binding = 3) readonly buffer QDirBuf {
+    DipoleNodeF32 q_dir[];
+};
+
+layout(std430, binding = 4) readonly buffer TgtM2lBinPtrBuf {
+    uint tgt_m2l_bin_ptr[];
+};
+
+layout(std430, binding = 5) readonly buffer TgtM2lBinsBuf {
+    TgtM2lBinF32 tgt_m2l_bins[];
+};
+
+layout(std430, binding = 6) readonly buffer TgtM2lListBuf {
+    uvec2 tgt_m2l_list[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_rhs;
+    uint q_rhs_stride;
+    uint pad;
+    float k;
+    float beta_im;
+} pc;
+
+shared vec4 s_node[56];
+shared vec4 s_Q0_re[56];
+shared vec4 s_Q0_im[56];
+shared vec4 s_Q1_re[56];
+shared vec4 s_Q1_im[56];
+
+shared vec3 s_tnode[14];
+shared vec2 s_m2l_red0[4][14][4];
+shared vec2 s_m2l_red1[4][14][4];
+shared vec2 s_poly0[10][4];
+shared vec2 s_poly1[10][4];
+
+const float PINV_C0    = -0.08190123;
+const float PINV_C1    =  0.12357022;
+const float PINV_CSQ   =  0.11335814;
+const float PINV_CCR   =  0.20545692;
+const float PINV_F0    =  0.27586830;
+const float PINV_F1    =  0.13465991;
+const float PINV_FDIAG =  0.31021687;
+const float PINV_FOFF  = -0.38182467;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+vec2 fit_monomial_0(uint mu, uint c) {
+    vec2 f0  = s_m2l_red0[0][0][c];
+    vec2 f1  = s_m2l_red0[0][1][c];
+    vec2 f2  = s_m2l_red0[0][2][c];
+    vec2 f3  = s_m2l_red0[0][3][c];
+    vec2 f4  = s_m2l_red0[0][4][c];
+    vec2 f5  = s_m2l_red0[0][5][c];
+    vec2 f6  = s_m2l_red0[0][6][c];
+    vec2 f7  = s_m2l_red0[0][7][c];
+    if (mu == 0u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 ff = (s_m2l_red0[0][8][c] + s_m2l_red0[0][9][c])
+                + (s_m2l_red0[0][10][c] + s_m2l_red0[0][11][c])
+                + (s_m2l_red0[0][12][c] + s_m2l_red0[0][13][c]);
+        return PINV_C0 * fc + PINV_F0 * ff;
+    } else if (mu == 1u) {
+        vec2 fc = (f4 + f5 + f6 + f7) - (f0 + f1 + f2 + f3);
+        return PINV_C1 * fc + PINV_F1 * (s_m2l_red0[0][9][c] - s_m2l_red0[0][8][c]);
+    } else if (mu == 2u) {
+        vec2 fc = (f2 + f3 + f6 + f7) - (f0 + f1 + f4 + f5);
+        return PINV_C1 * fc + PINV_F1 * (s_m2l_red0[0][11][c] - s_m2l_red0[0][10][c]);
+    } else if (mu == 3u) {
+        vec2 fc = (f1 + f3 + f5 + f7) - (f0 + f2 + f4 + f6);
+        return PINV_C1 * fc + PINV_F1 * (s_m2l_red0[0][13][c] - s_m2l_red0[0][12][c]);
+    } else if (mu == 4u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 fx = s_m2l_red0[0][8][c] + s_m2l_red0[0][9][c];
+        vec2 fo = (s_m2l_red0[0][10][c] + s_m2l_red0[0][11][c])
+                + (s_m2l_red0[0][12][c] + s_m2l_red0[0][13][c]);
+        return PINV_CSQ * fc + PINV_FDIAG * fx + PINV_FOFF * fo;
+    } else if (mu == 5u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 fy = s_m2l_red0[0][10][c] + s_m2l_red0[0][11][c];
+        vec2 fo = (s_m2l_red0[0][8][c] + s_m2l_red0[0][9][c])
+                + (s_m2l_red0[0][12][c] + s_m2l_red0[0][13][c]);
+        return PINV_CSQ * fc + PINV_FDIAG * fy + PINV_FOFF * fo;
+    } else if (mu == 6u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 fz = s_m2l_red0[0][12][c] + s_m2l_red0[0][13][c];
+        vec2 fo = (s_m2l_red0[0][8][c] + s_m2l_red0[0][9][c])
+                + (s_m2l_red0[0][10][c] + s_m2l_red0[0][11][c]);
+        return PINV_CSQ * fc + PINV_FDIAG * fz + PINV_FOFF * fo;
+    } else if (mu == 7u) {
+        return PINV_CCR * ((f0 + f1 + f6 + f7) - (f2 + f3 + f4 + f5));
+    } else if (mu == 8u) {
+        return PINV_CCR * ((f0 + f2 + f5 + f7) - (f1 + f3 + f4 + f6));
+    } else {
+        return PINV_CCR * ((f0 + f3 + f4 + f7) - (f1 + f2 + f5 + f6));
+    }
+}
+
+vec2 fit_monomial_1(uint mu, uint c) {
+    vec2 f0  = s_m2l_red1[0][0][c];
+    vec2 f1  = s_m2l_red1[0][1][c];
+    vec2 f2  = s_m2l_red1[0][2][c];
+    vec2 f3  = s_m2l_red1[0][3][c];
+    vec2 f4  = s_m2l_red1[0][4][c];
+    vec2 f5  = s_m2l_red1[0][5][c];
+    vec2 f6  = s_m2l_red1[0][6][c];
+    vec2 f7  = s_m2l_red1[0][7][c];
+    if (mu == 0u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 ff = (s_m2l_red1[0][8][c] + s_m2l_red1[0][9][c])
+                + (s_m2l_red1[0][10][c] + s_m2l_red1[0][11][c])
+                + (s_m2l_red1[0][12][c] + s_m2l_red1[0][13][c]);
+        return PINV_C0 * fc + PINV_F0 * ff;
+    } else if (mu == 1u) {
+        vec2 fc = (f4 + f5 + f6 + f7) - (f0 + f1 + f2 + f3);
+        return PINV_C1 * fc + PINV_F1 * (s_m2l_red1[0][9][c] - s_m2l_red1[0][8][c]);
+    } else if (mu == 2u) {
+        vec2 fc = (f2 + f3 + f6 + f7) - (f0 + f1 + f4 + f5);
+        return PINV_C1 * fc + PINV_F1 * (s_m2l_red1[0][11][c] - s_m2l_red1[0][10][c]);
+    } else if (mu == 3u) {
+        vec2 fc = (f1 + f3 + f5 + f7) - (f0 + f2 + f4 + f6);
+        return PINV_C1 * fc + PINV_F1 * (s_m2l_red1[0][13][c] - s_m2l_red1[0][12][c]);
+    } else if (mu == 4u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 fx = s_m2l_red1[0][8][c] + s_m2l_red1[0][9][c];
+        vec2 fo = (s_m2l_red1[0][10][c] + s_m2l_red1[0][11][c])
+                + (s_m2l_red1[0][12][c] + s_m2l_red1[0][13][c]);
+        return PINV_CSQ * fc + PINV_FDIAG * fx + PINV_FOFF * fo;
+    } else if (mu == 5u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 fy = s_m2l_red1[0][10][c] + s_m2l_red1[0][11][c];
+        vec2 fo = (s_m2l_red1[0][8][c] + s_m2l_red1[0][9][c])
+                + (s_m2l_red1[0][12][c] + s_m2l_red1[0][13][c]);
+        return PINV_CSQ * fc + PINV_FDIAG * fy + PINV_FOFF * fo;
+    } else if (mu == 6u) {
+        vec2 fc = (f0 + f1) + (f2 + f3) + (f4 + f5) + (f6 + f7);
+        vec2 fz = s_m2l_red1[0][12][c] + s_m2l_red1[0][13][c];
+        vec2 fo = (s_m2l_red1[0][8][c] + s_m2l_red1[0][9][c])
+                + (s_m2l_red1[0][10][c] + s_m2l_red1[0][11][c]);
+        return PINV_CSQ * fc + PINV_FDIAG * fz + PINV_FOFF * fo;
+    } else if (mu == 7u) {
+        return PINV_CCR * ((f0 + f1 + f6 + f7) - (f2 + f3 + f4 + f5));
+    } else if (mu == 8u) {
+        return PINV_CCR * ((f0 + f2 + f5 + f7) - (f1 + f3 + f4 + f6));
+    } else {
+        return PINV_CCR * ((f0 + f3 + f4 + f7) - (f1 + f2 + f5 + f6));
+    }
+}
+
+void main() {
+    uint wid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = (wid << 6u) + lid;
+    bool valid = gid < pc.n;
+
+    uint bin_start = tgt_m2l_bin_ptr[wid];
+    uint bin_end = tgt_m2l_bin_ptr[wid + 1u];
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+
+    if (bin_start < bin_end) {
+        if (lid < 14u) {
+            s_tnode[lid] = clusters[wid].nodes[lid].xyz;
+        }
+        barrier();
+
+        vec3 cT = clusters[wid].center_radius.xyz;
+        vec3 xi = valid ? geom[gid].centroid_w3.xyz : vec3(0.0);
+        vec3 ni = valid ? geom[gid].normal_thresh2.xyz : vec3(0.0);
+        vec3 dx_i = xi - cT;
+        float dx2_i = dot(dx_i, dx_i);
+        vec4 tax0 = clusters[wid].ax0;
+        vec4 tax1 = clusters[wid].ax1;
+        vec4 tax2 = clusters[wid].ax2;
+        float u_i = dot(tax0.xyz, dx_i) + tax0.w;
+        float v_i = dot(tax1.xyz, dx_i) + tax1.w;
+        float w_i = dot(tax2.xyz, dx_i) + tax2.w;
+        float uu_i = u_i * u_i;
+        float vv_i = v_i * v_i;
+        float ww_i = w_i * w_i;
+        float uv_i = u_i * v_i;
+        float uw_i = u_i * w_i;
+        float vw_i = v_i * w_i;
+
+        uint sub_c = lid / 14u;         // 0..3
+        uint sub_m = lid - sub_c * 14u; // 0..13
+        vec3 x_t = (lid < 56u) ? s_tnode[sub_m] : vec3(0.0);
+
+        float k = pc.k;
+        float beta_im = pc.beta_im;
+
+        for (uint b = bin_start; b < bin_end; ++b) {
+            TgtM2lBinF32 tb = tgt_m2l_bins[b];
+            uint list_end = tb.list_start + tb.list_count;
+
+            vec2 S0 = vec2(0.0);
+            vec3 G0_re = vec3(0.0);
+            vec3 G0_im = vec3(0.0);
+            vec2 S1 = vec2(0.0);
+            vec3 G1_re = vec3(0.0);
+            vec3 G1_im = vec3(0.0);
+
+            for (uint p = tb.list_start; p < list_end; p += 4u) {
+                uint batch = min(4u, list_end - p);
+                uint n_nodes = batch * 14u;
+                if (lid < n_nodes) {
+                    uvec2 entry = tgt_m2l_list[p + sub_c];
+                    s_node[lid] = clusters[entry.x].nodes[sub_m];
+                    uint q_idx = entry.y * 14u + sub_m;
+                    DipoleNodeF32 dn0 = q_dir[q_idx];
+                    s_Q0_re[lid] = dn0.q_re;
+                    s_Q0_im[lid] = dn0.q_im;
+                    if (SPEC_NUM_RHS > 1u) {
+                        DipoleNodeF32 dn1 = q_dir[pc.q_rhs_stride + q_idx];
+                        s_Q1_re[lid] = dn1.q_re;
+                        s_Q1_im[lid] = dn1.q_im;
+                    }
+                }
+                barrier();
+
+                if (lid < 56u) {
+                    for (uint m = sub_c; m < n_nodes; m += 4u) {
+                        vec3 dc = s_node[m].xyz - x_t;
+                        float r2 = dot(dc, dc);
+                        float inv_r = inversesqrt(r2);
+                        float r = r2 * inv_r;
+                        float kr = k * r;
+                        float inv_r2 = inv_r * inv_r;
+                        vec2 eikr_r2 = vec2(cos(kr), sin(kr)) * inv_r2;
+                        float bi_r = beta_im * inv_r;
+                        vec2 e_cn = cmul(eikr_r2, vec2(1.0, bi_r));
+                        vec2 s_fac = vec2(-1.0, kr);
+                        vec2 g_fac = vec2(-3.0, fma(-3.0, bi_r, kr)) * inv_r;
+
+                        vec3 qr0 = s_Q0_re[m].xyz;
+                        vec3 qi0 = s_Q0_im[m].xyz;
+                        vec2 e_dq0 = cmul(eikr_r2, vec2(dot(dc, qr0), dot(dc, qi0))) * inv_r;
+                        S0 += cmul(s_fac, e_dq0);
+                        vec2 gdc0 = cmul(g_fac, e_dq0);
+                        G0_re += gdc0.x * dc + e_cn.x * qr0 - e_cn.y * qi0;
+                        G0_im += gdc0.y * dc + e_cn.x * qi0 + e_cn.y * qr0;
+
+                        if (SPEC_NUM_RHS > 1u) {
+                            vec3 qr1 = s_Q1_re[m].xyz;
+                            vec3 qi1 = s_Q1_im[m].xyz;
+                            vec2 e_dq1 = cmul(eikr_r2, vec2(dot(dc, qr1), dot(dc, qi1))) * inv_r;
+                            S1 += cmul(s_fac, e_dq1);
+                            vec2 gdc1 = cmul(g_fac, e_dq1);
+                            G1_re += gdc1.x * dc + e_cn.x * qr1 - e_cn.y * qi1;
+                            G1_im += gdc1.y * dc + e_cn.x * qi1 + e_cn.y * qr1;
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            if (lid < 56u) {
+                s_m2l_red0[sub_c][sub_m][0] = S0;
+                s_m2l_red0[sub_c][sub_m][1] = vec2(G0_re.x, G0_im.x);
+                s_m2l_red0[sub_c][sub_m][2] = vec2(G0_re.y, G0_im.y);
+                s_m2l_red0[sub_c][sub_m][3] = vec2(G0_re.z, G0_im.z);
+                if (SPEC_NUM_RHS > 1u) {
+                    s_m2l_red1[sub_c][sub_m][0] = S1;
+                    s_m2l_red1[sub_c][sub_m][1] = vec2(G1_re.x, G1_im.x);
+                    s_m2l_red1[sub_c][sub_m][2] = vec2(G1_re.y, G1_im.y);
+                    s_m2l_red1[sub_c][sub_m][3] = vec2(G1_re.z, G1_im.z);
+                }
+            }
+            barrier();
+
+            if (lid < 14u) {
+                vec3 dxt = s_tnode[lid] - cT;
+                float proj = dot(tb.dir_invd.xyz, dxt);
+                float perp2 = max(dot(dxt, dxt) - proj * proj, 0.0);
+                float phi_t = k * fma(0.5 * tb.dir_invd.w, perp2, -proj);
+                vec2 demod = vec2(cos(phi_t), -sin(phi_t));
+                for (uint c = 0u; c < 4u; ++c) {
+                    vec2 sum0 = (s_m2l_red0[0][lid][c] + s_m2l_red0[1][lid][c])
+                              + (s_m2l_red0[2][lid][c] + s_m2l_red0[3][lid][c]);
+                    s_m2l_red0[0][lid][c] = cmul(sum0, demod);
+                    if (SPEC_NUM_RHS > 1u) {
+                        vec2 sum1 = (s_m2l_red1[0][lid][c] + s_m2l_red1[1][lid][c])
+                                  + (s_m2l_red1[2][lid][c] + s_m2l_red1[3][lid][c]);
+                        s_m2l_red1[0][lid][c] = cmul(sum1, demod);
+                    }
+                }
+            }
+            barrier();
+
+            if (lid < 40u) {
+                uint mu = lid >> 2u;
+                uint c = lid & 3u;
+                s_poly0[mu][c] = fit_monomial_0(mu, c);
+                if (SPEC_NUM_RHS > 1u) {
+                    s_poly1[mu][c] = fit_monomial_1(mu, c);
+                }
+            }
+            barrier();
+
+            if (valid) {
+                float proj_i = dot(tb.dir_invd.xyz, dx_i);
+                float perp2_i = max(dx2_i - proj_i * proj_i, 0.0);
+                float phi_i = k * fma(0.5 * tb.dir_invd.w, perp2_i, -proj_i);
+                vec2 mod_i = vec2(cos(phi_i), sin(phi_i));
+
+                vec2 f0 = (s_poly0[0][0] + ni.x * s_poly0[0][1] + ni.y * s_poly0[0][2] + ni.z * s_poly0[0][3])
+                        + u_i  * (s_poly0[1][0] + ni.x * s_poly0[1][1] + ni.y * s_poly0[1][2] + ni.z * s_poly0[1][3])
+                        + v_i  * (s_poly0[2][0] + ni.x * s_poly0[2][1] + ni.y * s_poly0[2][2] + ni.z * s_poly0[2][3])
+                        + w_i  * (s_poly0[3][0] + ni.x * s_poly0[3][1] + ni.y * s_poly0[3][2] + ni.z * s_poly0[3][3])
+                        + uu_i * (s_poly0[4][0] + ni.x * s_poly0[4][1] + ni.y * s_poly0[4][2] + ni.z * s_poly0[4][3])
+                        + vv_i * (s_poly0[5][0] + ni.x * s_poly0[5][1] + ni.y * s_poly0[5][2] + ni.z * s_poly0[5][3])
+                        + ww_i * (s_poly0[6][0] + ni.x * s_poly0[6][1] + ni.y * s_poly0[6][2] + ni.z * s_poly0[6][3])
+                        + uv_i * (s_poly0[7][0] + ni.x * s_poly0[7][1] + ni.y * s_poly0[7][2] + ni.z * s_poly0[7][3])
+                        + uw_i * (s_poly0[8][0] + ni.x * s_poly0[8][1] + ni.y * s_poly0[8][2] + ni.z * s_poly0[8][3])
+                        + vw_i * (s_poly0[9][0] + ni.x * s_poly0[9][1] + ni.y * s_poly0[9][2] + ni.z * s_poly0[9][3]);
+                acc0 += dvec2(cmul(f0, mod_i));
+
+                if (SPEC_NUM_RHS > 1u) {
+                    vec2 f1 = (s_poly1[0][0] + ni.x * s_poly1[0][1] + ni.y * s_poly1[0][2] + ni.z * s_poly1[0][3])
+                            + u_i  * (s_poly1[1][0] + ni.x * s_poly1[1][1] + ni.y * s_poly1[1][2] + ni.z * s_poly1[1][3])
+                            + v_i  * (s_poly1[2][0] + ni.x * s_poly1[2][1] + ni.y * s_poly1[2][2] + ni.z * s_poly1[2][3])
+                            + w_i  * (s_poly1[3][0] + ni.x * s_poly1[3][1] + ni.y * s_poly1[3][2] + ni.z * s_poly1[3][3])
+                            + uu_i * (s_poly1[4][0] + ni.x * s_poly1[4][1] + ni.y * s_poly1[4][2] + ni.z * s_poly1[4][3])
+                            + vv_i * (s_poly1[5][0] + ni.x * s_poly1[5][1] + ni.y * s_poly1[5][2] + ni.z * s_poly1[5][3])
+                            + ww_i * (s_poly1[6][0] + ni.x * s_poly1[6][1] + ni.y * s_poly1[6][2] + ni.z * s_poly1[6][3])
+                            + uv_i * (s_poly1[7][0] + ni.x * s_poly1[7][1] + ni.y * s_poly1[7][2] + ni.z * s_poly1[7][3])
+                            + uw_i * (s_poly1[8][0] + ni.x * s_poly1[8][1] + ni.y * s_poly1[8][2] + ni.z * s_poly1[8][3])
+                            + vw_i * (s_poly1[9][0] + ni.x * s_poly1[9][1] + ni.y * s_poly1[9][2] + ni.z * s_poly1[9][3]);
+                    acc1 += dvec2(cmul(f1, mod_i));
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (valid) {
+        y_out[gid] = acc0;
+        if (SPEC_NUM_RHS > 1u) {
+            y_out[pc.n + gid] = acc1;
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "hrtf-solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hrtf-core = { path = "../hrtf-core" }
+hrtf-gpu = { path = "../hrtf-gpu" }
+num-complex.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

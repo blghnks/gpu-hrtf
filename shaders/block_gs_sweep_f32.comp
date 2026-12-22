@@ -1,0 +1,177 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+
+// Fused FP32 near-field residual + column-major block-inverse update with
+// race-free ping-pong multi-color Block Gauss-Seidel (color_stride = 1, 2, 4)
+// for block_size == 32.
+// 256 threads = 32 rows x 8 threads/row (Phase 1, full 64B cacheline coalescing)
+//             = 8 chunks of 4 cols x 32 rows (Phase 2).
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint SPEC_NUM_RHS = 1u;
+
+layout(std430, binding = 0) readonly buffer RowPtrBuf {
+    uint row_ptr[];
+};
+
+layout(std430, binding = 1) readonly buffer ColIdxBuf {
+    uint col_idx[];
+};
+
+layout(std430, binding = 2) readonly buffer ValsF32Buf {
+    vec2 near_vals_f32[];
+};
+
+layout(std430, binding = 3) readonly buffer InvBlocksBuf {
+    vec2 inv_blocks[];
+};
+
+layout(std430, binding = 4) readonly buffer OrigXBuf {
+    dvec2 x_orig[];
+};
+
+layout(std430, binding = 5) readonly buffer InZF32Buf {
+    vec2 z_in_f32[];
+};
+
+layout(std430, binding = 6) writeonly buffer OutZF32Buf {
+    vec2 z_out_f32[];
+};
+
+layout(std430, binding = 7) buffer OutZBuf {
+    dvec2 z_out[];
+};
+
+layout(std430, binding = 8) readonly buffer BlockGammaBuf {
+    float block_gamma[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_rhs;
+    uint color_offset;
+    uint color_stride;
+    uint write_f64;
+    float omega;
+} pc;
+
+shared vec2 s_r0[32];
+shared vec2 s_r1[32];
+shared vec2 s_d0[8][32];
+shared vec2 s_d1[8][32];
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+void main() {
+    uint bid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = bid << 5u;
+    if (base >= pc.n) {
+        return;
+    }
+    uint count = min(32u, pc.n - base);
+
+    // Inactive color blocks OR unstable blocks (pathological overlapping/pinched mesh fold):
+    // freeze at exact Block-Jacobi solution (pass-through z_in_f32 -> z_out_f32, 100% linear!)
+    // Healthy blocks stay <= ~6.6 even at Nyquist limit; self-overlapping folds jump to 17-40+.
+    float bg = block_gamma[bid];
+    if ((bid % pc.color_stride) != pc.color_offset || bg < 0.0 || bg > 10.0) {
+        if (lid < count) {
+            uint gid = base + lid;
+            vec2 z0 = z_in_f32[gid];
+            z_out_f32[gid] = z0;
+            if (pc.write_f64 != 0u) {
+                z_out[gid] = dvec2(z0);
+            }
+            if (SPEC_NUM_RHS > 1u) {
+                vec2 z1 = z_in_f32[pc.n + gid];
+                z_out_f32[pc.n + gid] = z1;
+                if (pc.write_f64 != 0u) {
+                    z_out[pc.n + gid] = dvec2(z1);
+                }
+            }
+        }
+        return;
+    }
+
+    // Phase 1: Fused near-field residual r = x_orig - N * z_in_f32 (8 threads/row)
+    uint r_local = lid >> 3u;
+    uint lane = lid & 7u;
+    if (r_local < count) {
+        uint row = base + r_local;
+        uint start = row_ptr[row];
+        uint end = row_ptr[row + 1u];
+        vec2 acc0 = vec2(0.0);
+        vec2 acc1 = vec2(0.0);
+        for (uint p = start + lane; p < end; p += 8u) {
+            uint col = col_idx[p];
+            vec2 a = near_vals_f32[p];
+            acc0 += cmul(a, z_in_f32[col]);
+            if (SPEC_NUM_RHS > 1u) {
+                acc1 += cmul(a, z_in_f32[pc.n + col]);
+            }
+        }
+        acc0 += subgroupShuffleXor(acc0, 4u);
+        acc0 += subgroupShuffleXor(acc0, 2u);
+        acc0 += subgroupShuffleXor(acc0, 1u);
+        if (SPEC_NUM_RHS > 1u) {
+            acc1 += subgroupShuffleXor(acc1, 4u);
+            acc1 += subgroupShuffleXor(acc1, 2u);
+            acc1 += subgroupShuffleXor(acc1, 1u);
+        }
+        if (lane == 0u) {
+            s_r0[r_local] = vec2(x_orig[row]) - acc0;
+            if (SPEC_NUM_RHS > 1u) {
+                s_r1[r_local] = vec2(x_orig[pc.n + row]) - acc1;
+            }
+        }
+    }
+    barrier();
+
+    // Phase 2: Coalesced column-major block inverse multiply D^{-1} * r using all 256 threads
+    uint row_l = lid & 31u;
+    uint chunk = lid >> 5u;
+    uint j_start = chunk << 2u;
+    uint j_end = min(j_start + 4u, count);
+    vec2 d0 = vec2(0.0);
+    vec2 d1 = vec2(0.0);
+    if (row_l < count) {
+        uint block_base = (bid << 10u) + row_l;
+        for (uint j = j_start; j < j_end; ++j) {
+            vec2 a = inv_blocks[block_base + (j << 5u)];
+            d0 += cmul(a, s_r0[j]);
+            if (SPEC_NUM_RHS > 1u) {
+                d1 += cmul(a, s_r1[j]);
+            }
+        }
+    }
+    s_d0[chunk][row_l] = d0;
+    if (SPEC_NUM_RHS > 1u) {
+        s_d1[chunk][row_l] = d1;
+    }
+    barrier();
+
+    if (lid < count) {
+        uint gid = base + lid;
+        vec2 corr0 = ((s_d0[0][lid] + s_d0[1][lid]) + (s_d0[2][lid] + s_d0[3][lid])
+                    + (s_d0[4][lid] + s_d0[5][lid]) + (s_d0[6][lid] + s_d0[7][lid])) * pc.omega;
+        vec2 z0 = z_in_f32[gid] + corr0;
+        z_out_f32[gid] = z0;
+        if (pc.write_f64 != 0u) {
+            z_out[gid] = dvec2(z0);
+        }
+        if (SPEC_NUM_RHS > 1u) {
+            vec2 corr1 = ((s_d1[0][lid] + s_d1[1][lid]) + (s_d1[2][lid] + s_d1[3][lid])
+                        + (s_d1[4][lid] + s_d1[5][lid]) + (s_d1[6][lid] + s_d1[7][lid])) * pc.omega;
+            vec2 z1 = z_in_f32[pc.n + gid] + corr1;
+            z_out_f32[pc.n + gid] = z1;
+            if (pc.write_f64 != 0u) {
+                z_out[pc.n + gid] = dvec2(z1);
+            }
+        }
+    }
+}

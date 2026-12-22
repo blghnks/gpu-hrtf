@@ -1,0 +1,17 @@
+[package]
+name = "gpu-hrtf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hrtf-core = { path = "../hrtf-core" }
+hrtf-gpu = { path = "../hrtf-gpu" }
+hrtf-sofa = { path = "../hrtf-sofa" }
+hrtf-solver = { path = "../hrtf-solver" }
+num-complex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

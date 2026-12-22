@@ -1,0 +1,85 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 32) in;
+
+// Column-major FP32 inverse blocks: inv_blocks[bid * bs * bs + col * bs + row]
+layout(std430, binding = 0) readonly buffer InvBlocksBuf {
+    vec2 inv_blocks[];
+};
+
+// When accum == 0, x_in is dvec2 (initial vec_x); when accum == 1, x_in is vec2 (residual vec_r).
+// Keep binding 1 as dvec2 for accum == 0 and vec2 via separate binding or keep vec_r as dvec2?
+// Actually we cast on load: let's keep x_in as dvec2 for init & vec_r as dvec2 (only 0.6 MiB!)
+// OR use FP32 for vec_r via specialization constant! Here keep dvec2 for uniform binding (vec_r is only 0.6 MB).
+layout(std430, binding = 1) readonly buffer InVecBuf {
+    dvec2 x_in[];
+};
+
+layout(std430, binding = 2) buffer OutVecBuf {
+    dvec2 y_out[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutF32Buf {
+    vec2 y_out_f32[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_rhs;
+    uint block_size;
+    uint accum;
+    double omega;
+} pc;
+
+shared vec2 s_x0[32];
+shared vec2 s_x1[32];
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+void main() {
+    uint bid = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint bs = pc.block_size;
+    uint base = bid * bs;
+    uint gid = base + lid;
+    uint count = min(bs, pc.n - base);
+
+    if (lid < count) {
+        s_x0[lid] = vec2(x_in[gid]);
+        if (pc.num_rhs > 1u) {
+            s_x1[lid] = vec2(x_in[pc.n + gid]);
+        }
+    }
+    barrier();
+
+    if (lid < count) {
+        uint block_base = bid * bs * bs + lid;
+        vec2 acc0 = vec2(0.0);
+        vec2 acc1 = vec2(0.0);
+        for (uint j = 0u; j < count; ++j) {
+            // 100% coalesced across all 32 threads in the wavefront!
+            vec2 a = inv_blocks[block_base + j * bs];
+            acc0 += cmul(a, s_x0[j]);
+            if (pc.num_rhs > 1u) {
+                acc1 += cmul(a, s_x1[j]);
+            }
+        }
+        float om = float(pc.omega);
+        if (pc.accum != 0u) {
+            y_out[gid] += dvec2(acc0 * om);
+            if (pc.num_rhs > 1u) {
+                y_out[pc.n + gid] += dvec2(acc1 * om);
+            }
+        } else {
+            y_out[gid] = dvec2(acc0);
+            y_out_f32[gid] = acc0;
+            if (pc.num_rhs > 1u) {
+                y_out[pc.n + gid] = dvec2(acc1);
+                y_out_f32[pc.n + gid] = acc1;
+            }
+        }
+    }
+}

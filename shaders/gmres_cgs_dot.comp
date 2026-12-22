@@ -1,0 +1,83 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Stage 1 of GPU CGS2 dot products + optional w norm:
+// Dispatch: (64, basis_len + (compute_norm ? 1 : 0), num_active)
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer VBasisBuf {
+    dvec2 v_basis[];
+};
+
+layout(std430, binding = 1) readonly buffer WVecBuf {
+    dvec2 w_vec[];
+};
+
+layout(std430, binding = 2) writeonly buffer PartialsBuf {
+    dvec2 partials[];
+};
+
+layout(std430, binding = 3) readonly buffer HBuf {
+    dvec2 h_buf[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint basis_len;
+    uint v_stride_rhs;  // (restart + 1) * n
+    uint h_stride;      // restart + 4
+    uint p_stride_rhs;  // (restart + 2) * 64
+    uint flag_slot;     // restart + 1
+    uint rhs_map_0;
+    uint rhs_map_1;
+    uint is_pass2;
+} pc;
+
+shared dvec2 s_red[256];
+
+void main() {
+    uint wid_x = gl_WorkGroupID.x;   // 0..63
+    uint k_idx = gl_WorkGroupID.y;   // 0..basis_len (k_idx == basis_len => ||w||^2)
+    uint slot = gl_WorkGroupID.z;    // 0 or 1
+    uint lid = gl_LocalInvocationID.x;
+
+    if (pc.is_pass2 != 0u) {
+        if (h_buf[slot * pc.h_stride + pc.flag_slot].x < 0.5) {
+            return;
+        }
+    }
+
+    uint rhs_id = (slot == 0u) ? pc.rhs_map_0 : pc.rhs_map_1;
+    uint w_base = slot * pc.n;
+    dvec2 acc = dvec2(0.0);
+
+    if (k_idx == pc.basis_len) {
+        double sq = 0.0;
+        for (uint i = wid_x * 256u + lid; i < pc.n; i += 64u * 256u) {
+            dvec2 wi = w_vec[w_base + i];
+            sq += wi.x * wi.x + wi.y * wi.y;
+        }
+        acc = dvec2(sq, 0.0);
+    } else {
+        uint v_base = rhs_id * pc.v_stride_rhs + k_idx * pc.n;
+        for (uint i = wid_x * 256u + lid; i < pc.n; i += 64u * 256u) {
+            dvec2 wi = w_vec[w_base + i];
+            dvec2 vi = v_basis[v_base + i];
+            // w * conj(v)
+            acc.x += wi.x * vi.x + wi.y * vi.y;
+            acc.y += wi.y * vi.x - wi.x * vi.y;
+        }
+    }
+
+    s_red[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_red[lid] += s_red[lid + s];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        partials[slot * pc.p_stride_rhs + k_idx * 64u + wid_x] = s_red[0];
+    }
+}

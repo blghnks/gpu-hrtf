@@ -1,0 +1,254 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Pass 1 (FP64 mode): Compact, divergence-free FP64 assembly of non-singular,
+// non-subdivided near-field pairs (i != j && dist^2 >= 1.69 * area_j), pre-sorted by
+// quadrature order (4-pt, then 7-pt, then 13-pt) in `regular_pairs`.
+layout(local_size_x = 64) in;
+
+struct ElemGeomF64 {
+    dvec4 v0_area;
+    dvec4 v1_jac;
+    dvec4 v2_thresh2;
+    dvec4 centroid_pad;
+    dvec4 normal_pad;
+};
+
+struct ElemBcF64 {
+    dvec4 adm_kind;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF64 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer BcBuf {
+    ElemBcF64 bcs[];
+};
+
+layout(std430, binding = 2) readonly buffer PairRowBuf {
+    uint pair_row[];
+};
+
+layout(std430, binding = 3) readonly buffer PairColBuf {
+    uint pair_col[];
+};
+
+layout(std430, binding = 4) writeonly buffer OutValsBuf {
+    dvec2 out_vals[];
+};
+
+layout(std430, binding = 5) writeonly buffer OutValsF32Buf {
+    vec2 out_vals_f32[];
+};
+
+layout(std430, binding = 6) readonly buffer RegularPairsBuf {
+    uint regular_pairs[]; // pre-sorted: [0..n4) 4-pt, [n4..n4+n7) 7-pt, [n4+n7..num_reg) 13-pt
+};
+
+layout(push_constant) uniform Params {
+    uint num_reg;
+    uint n4;
+    uint n47;
+    uint pad;
+    double k;
+    double beta_im;
+} pc;
+
+const double INV_4PI = 0.07957747154594767;
+const double HALF_PI_HI = 1.5707963267948966;
+const double HALF_PI_LO = 6.123233995736766e-17;
+const double INV_HALF_PI = 0.6366197723675814;
+
+const double TR4_S[4] = double[4](1.0 / 3.0, 0.2, 0.6, 0.2);
+const double TR4_T[4] = double[4](1.0 / 3.0, 0.2, 0.2, 0.6);
+const double TR4_W[4] = double[4](-0.28125, 0.26041666666666669, 0.26041666666666669, 0.26041666666666669);
+
+const double TR7_S[7] = double[7](
+    0.1012865073235, 0.7974269853531, 0.1012865073235,
+    0.4701420641051, 0.4701420641051, 0.0597158717898, 1.0 / 3.0
+);
+const double TR7_T[7] = double[7](
+    0.1012865073235, 0.1012865073235, 0.7974269853531,
+    0.0597158717898, 0.4701420641051, 0.4701420641051, 1.0 / 3.0
+);
+const double TR7_W[7] = double[7](
+    0.0629695902724, 0.0629695902724, 0.0629695902724,
+    0.06619707639425, 0.06619707639425, 0.06619707639425, 0.1125
+);
+
+const double TR13_S[13] = double[13](
+    0.0651301029022, 0.8697397941956, 0.0651301029022,
+    0.3128654960049, 0.6384441885698, 0.0486903154253,
+    0.6384441885698, 0.3128654960049, 0.0486903154253,
+    0.2603459660790, 0.4793080678419, 0.2603459660790, 1.0 / 3.0
+);
+const double TR13_T[13] = double[13](
+    0.0651301029022, 0.0651301029022, 0.8697397941956,
+    0.0486903154253, 0.3128654960049, 0.6384441885698,
+    0.0486903154253, 0.6384441885698, 0.3128654960049,
+    0.2603459660790, 0.2603459660790, 0.4793080678419, 1.0 / 3.0
+);
+const double TR13_W[13] = double[13](
+    0.0266736178044, 0.0266736178044, 0.0266736178044,
+    0.03855688044515, 0.03855688044515, 0.03855688044515,
+    0.03855688044515, 0.03855688044515, 0.03855688044515,
+    0.0878076287166, 0.0878076287166, 0.0878076287166, -0.07478502223385
+);
+
+dvec2 cmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+dvec2 cexp_i_f64(double angle) {
+    double n = floor(angle * INV_HALF_PI + 0.5);
+    double r = (angle - n * HALF_PI_HI) - n * HALF_PI_LO;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+        + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7
+        + r2 * (2.0876756987868100e-9 - 1.1470745597729725e-11 * r2))))));
+    double s = r * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+        + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6
+        + r2 * (-2.5052108385441720e-8 + r2 * (1.6059043836821613e-10
+        - 7.6471637318198165e-13 * r2)))))));
+    int q = int(mod(n, 4.0));
+    if (q < 0) q += 4;
+    if (q == 0) return dvec2(c, s);
+    if (q == 1) return dvec2(-s, c);
+    if (q == 2) return dvec2(-c, -s);
+    return dvec2(s, -c);
+}
+
+dvec3 tri_pt(dvec3 v0, dvec3 v1, dvec3 v2, double s, double t) {
+    double w = 1.0 - s - t;
+    return s * v0 + t * v1 + w * v2;
+}
+
+void eval_gp_rigid(
+    dvec3 x, dvec3 nx, dvec3 y, double d_dot_ny, double nx_ny, double wga, double k, double beta_im,
+    inout dvec2 m_acc
+) {
+    dvec3 diff = y - x;
+    double r = sqrt(dot(diff, diff));
+    double inv_r = 1.0 / r;
+    double scale = wga * inv_r * INV_4PI;
+    dvec2 zg = cexp_i_f64(k * r) * scale;
+    double dr_dny = d_dot_ny * inv_r;
+    double inv_r2 = inv_r * inv_r;
+    double rq = (-dot(diff, nx)) * d_dot_ny * inv_r2;
+    double t = 3.0 * rq + nx_ny;
+    m_acc += cmul(
+        zg,
+        dvec2(inv_r * (t - dr_dny), k * (dr_dny - rq) + beta_im * inv_r2 * t)
+    );
+}
+
+void eval_gp(
+    dvec3 x, dvec3 nx, dvec3 y, double d_dot_ny, double nx_ny, double wga, double k, double k2,
+    inout dvec2 g, inout dvec2 h, inout dvec2 hp, inout dvec2 e
+) {
+    dvec3 diff = y - x;
+    double r = sqrt(dot(diff, diff));
+    double inv_r = 1.0 / r;
+    double scale = wga * inv_r * INV_4PI;
+    dvec2 zg = cexp_i_f64(k * r) * scale;
+    dvec2 dg = cmul(zg, dvec2(-inv_r, k));
+
+    double dr_dny = d_dot_ny * inv_r;
+    double dr_dnx = -dot(diff, nx) * inv_r;
+    double rq = dr_dny * dr_dnx;
+    double inv_r2 = inv_r * inv_r;
+    dvec2 ze_fac = dvec2((3.0 * inv_r2 - k2) * rq + nx_ny * inv_r2, -k * inv_r * (3.0 * rq + nx_ny));
+
+    g += zg;
+    h += dg * dr_dny;
+    hp += dg * dr_dnx;
+    e += cmul(zg, ze_fac);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.num_reg) {
+        return;
+    }
+    uint p = regular_pairs[idx];
+    uint i = pair_row[p];
+    uint j = pair_col[p];
+
+    ElemGeomF64 ei = geom[i];
+    ElemGeomF64 ej = geom[j];
+    dvec3 x = ei.centroid_pad.xyz;
+    dvec3 nx = ei.normal_pad.xyz;
+    dvec3 v0 = ej.v0_area.xyz;
+    dvec3 v1 = ej.v1_jac.xyz;
+    dvec3 v2 = ej.v2_thresh2.xyz;
+    dvec3 ny = ej.normal_pad.xyz;
+    double jac_j = ej.v1_jac.w;
+    double nx_ny = dot(nx, ny);
+    double d_dot_ny = dot(ej.centroid_pad.xyz - x, ny);
+
+    double k = pc.k;
+    double k2 = k * k;
+    double beta_im = pc.beta_im;
+    dvec4 bc_j = bcs[j].adm_kind;
+    bool rigid_only = (abs(bc_j.z) < 0.5);
+
+    dvec2 m_ij = dvec2(0.0);
+    dvec2 g = dvec2(0.0);
+    dvec2 h = dvec2(0.0);
+    dvec2 hp = dvec2(0.0);
+    dvec2 e = dvec2(0.0);
+
+    if (idx < pc.n4) {
+        if (rigid_only) {
+            for (int gp = 0; gp < 4; ++gp) {
+                dvec3 y = tri_pt(v0, v1, v2, TR4_S[gp], TR4_T[gp]);
+                eval_gp_rigid(x, nx, y, d_dot_ny, nx_ny, TR4_W[gp] * jac_j, k, beta_im, m_ij);
+            }
+        } else {
+            for (int gp = 0; gp < 4; ++gp) {
+                dvec3 y = tri_pt(v0, v1, v2, TR4_S[gp], TR4_T[gp]);
+                eval_gp(x, nx, y, d_dot_ny, nx_ny, TR4_W[gp] * jac_j, k, k2, g, h, hp, e);
+            }
+        }
+    } else if (idx < pc.n47) {
+        if (rigid_only) {
+            for (int gp = 0; gp < 7; ++gp) {
+                dvec3 y = tri_pt(v0, v1, v2, TR7_S[gp], TR7_T[gp]);
+                eval_gp_rigid(x, nx, y, d_dot_ny, nx_ny, TR7_W[gp] * jac_j, k, beta_im, m_ij);
+            }
+        } else {
+            for (int gp = 0; gp < 7; ++gp) {
+                dvec3 y = tri_pt(v0, v1, v2, TR7_S[gp], TR7_T[gp]);
+                eval_gp(x, nx, y, d_dot_ny, nx_ny, TR7_W[gp] * jac_j, k, k2, g, h, hp, e);
+            }
+        }
+    } else {
+        if (rigid_only) {
+            for (int gp = 0; gp < 13; ++gp) {
+                dvec3 y = tri_pt(v0, v1, v2, TR13_S[gp], TR13_T[gp]);
+                eval_gp_rigid(x, nx, y, d_dot_ny, nx_ny, TR13_W[gp] * jac_j, k, beta_im, m_ij);
+            }
+        } else {
+            for (int gp = 0; gp < 13; ++gp) {
+                dvec3 y = tri_pt(v0, v1, v2, TR13_S[gp], TR13_T[gp]);
+                eval_gp(x, nx, y, d_dot_ny, nx_ny, TR13_W[gp] * jac_j, k, k2, g, h, hp, e);
+            }
+        }
+    }
+
+    if (!rigid_only) {
+        dvec2 gp_term = g + dvec2(-hp.y * beta_im, hp.x * beta_im);
+        dvec2 m_rigid = h + dvec2(-e.y * beta_im, e.x * beta_im);
+        if (bc_j.z < -0.5) {
+            m_ij = m_rigid + cmul(gp_term, bc_j.xy);
+        } else if (bc_j.z > 0.5) {
+            m_ij = -gp_term;
+        } else {
+            m_ij = m_rigid;
+        }
+    }
+
+    out_vals[p] = m_ij;
+    out_vals_f32[p] = vec2(m_ij);
+}

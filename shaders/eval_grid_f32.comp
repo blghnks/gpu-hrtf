@@ -1,0 +1,203 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Tiled mixed-precision evaluation grid shader with exact FP64 phase-center shift:
+// Computes delta_r = (|y|^2 - 2*dot(y, x_eval)) / (r + r_eval) so k*delta_r stays small
+// regardless of evaluation radius, then multiplies by exact FP64 exp(i*k*r_eval) once per point.
+layout(local_size_x = 64) in;
+
+struct ElemGeomF32 {
+    vec4 centroid_w3;    // xyz = centroid, w = area / (12*pi)
+    vec4 normal_thresh2; // xyz = normal,   w = thresh_sq
+    vec4 q0_pad;         // xyz = q0 - centroid
+    vec4 q1_pad;         // xyz = q1 - centroid
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF32 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer EvalPtsBuf {
+    dvec4 eval_pts[];
+};
+
+layout(std430, binding = 2) readonly buffer SurfPhiBuf {
+    dvec2 surf_phi[];
+};
+
+layout(std430, binding = 3) readonly buffer SurfVelBuf {
+    dvec2 surf_vel[];
+};
+
+layout(std430, binding = 4) writeonly buffer OutPressureBuf {
+    dvec2 out_pressure[];
+};
+
+layout(push_constant) uniform Params {
+    uint n_elem;
+    uint n_eval;
+    uint num_rhs;
+    uint pad;
+    double k;
+    double rpfact;
+} pc;
+
+shared vec4 s_c_w3[64];
+shared vec4 s_norm_th2[64];
+shared vec3 s_d0[64];
+shared vec3 s_d1[64];
+shared vec2 s_phi0[64];
+shared vec2 s_phi1[64];
+shared vec2 s_vel0[64];
+shared vec2 s_vel1[64];
+
+const float THRESH_K2_W3_1PT = 0.0011936620731892151;
+const float THRESH_K2_W3_FF  = 0.12;
+const double INV_HALF_PI = 0.63661977236758134308;
+const double HALF_PI_HI  = 1.57079632679489655800;
+const double HALF_PI_LO  = 6.12323399573676603587e-17;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+dvec2 dcmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+dvec2 cexp_i_f64(double angle) {
+    double n = floor(angle * INV_HALF_PI + 0.5);
+    double r = (angle - n * HALF_PI_HI) - n * HALF_PI_LO;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+        + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7
+        + r2 * (2.0876756987868100e-9 - 1.1470745597729725e-11 * r2))))));
+    double s = r * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+        + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6
+        + r2 * (-2.5052108385441720e-8 + r2 * (1.6059043836821613e-10
+        - 7.6471637318198165e-13 * r2)))))));
+    int q = int(mod(n, 4.0));
+    if (q < 0) q += 4;
+    if (q == 0) return dvec2(c, s);
+    if (q == 1) return dvec2(-s, c);
+    if (q == 2) return dvec2(-c, -s);
+    return dvec2(s, -c);
+}
+
+vec2 phase_factor_3pt(vec3 dc, float k_inv_r, vec3 d0, vec3 d1) {
+    float p0 = dot(dc, d0) * k_inv_r;
+    float p1 = dot(dc, d1) * k_inv_r;
+    float S = fma(p0, p0, fma(p0, p1, p1 * p1));
+    float P = p0 * p1 * (p0 + p1);
+    float re = fma(-S, fma(-S, fma(-S, 9.25925926e-4, 2.77777778e-2), 3.33333333e-1), 1.0)
+             - 1.38888889e-3 * (P * P);
+    float im = P * fma(-S, fma(-S, 4.62962963e-4, 1.38888889e-2), 1.66666667e-1);
+    return vec2(re, im);
+}
+
+void eval_gh_pt_shifted(
+    vec3 y, vec3 x_eval, float r_eval, float dnj, float k, out vec2 g_out, out vec2 h_out
+) {
+    vec3 diff = y - x_eval;
+    float r2 = dot(diff, diff);
+    float inv_r = inversesqrt(r2);
+    float r = r2 * inv_r;
+    // Exact cancellation-free delta_r = r - r_eval = (|y|^2 - 2*dot(y, x_eval)) / (r + r_eval)
+    float delta_r = fma(-2.0, dot(y, x_eval), dot(y, y)) / (r + r_eval);
+    float kdr = k * delta_r;
+    vec2 zg = vec2(cos(kdr) * inv_r, sin(kdr) * inv_r);
+    vec2 dg = cmul(zg, vec2(-inv_r, k));
+    g_out = zg;
+    h_out = dg * (dnj * inv_r);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 3u;
+    uint m = gl_WorkGroupID.x * 16u + (lid >> 2u);
+    bool valid = m < pc.n_eval;
+
+    dvec3 x_eval_d = valid ? eval_pts[m].xyz : dvec3(0.0);
+    double r_eval_d = sqrt(dot(x_eval_d, x_eval_d));
+    vec3 x_eval = vec3(x_eval_d);
+    float r_eval = float(r_eval_d);
+    float k = float(pc.k);
+    float k2 = k * k;
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+
+    for (uint tile = 0u; tile < pc.n_elem; tile += 64u) {
+        uint j_idx = tile + lid;
+        if (j_idx < pc.n_elem) {
+            vec4 cw = geom[j_idx].centroid_w3;
+            s_c_w3[lid] = cw;
+            s_norm_th2[lid] = geom[j_idx].normal_thresh2;
+            s_d0[lid] = geom[j_idx].q0_pad.xyz;
+            s_d1[lid] = geom[j_idx].q1_pad.xyz;
+            s_phi0[lid] = vec2(surf_phi[j_idx]) * cw.w;
+            s_vel0[lid] = vec2(surf_vel[j_idx]) * cw.w;
+            if (pc.num_rhs > 1u) {
+                s_phi1[lid] = vec2(surf_phi[pc.n_elem + j_idx]) * cw.w;
+                s_vel1[lid] = vec2(surf_vel[pc.n_elem + j_idx]) * cw.w;
+            }
+        }
+        barrier();
+
+        uint count = min(64u, pc.n_elem - tile);
+        vec2 t0 = vec2(0.0);
+        vec2 t1 = vec2(0.0);
+
+        if (valid) {
+            for (uint j = lane; j < count; j += 4u) {
+                vec4 cw = s_c_w3[j];
+                vec4 nt = s_norm_th2[j];
+                vec3 cj = cw.xyz;
+                vec3 dc = cj - x_eval;
+                float r2_c = dot(dc, dc);
+                vec3 ny = nt.xyz;
+                float dnj = dot(dc, ny);
+                float k2w3 = k2 * cw.w;
+                float th2 = nt.w;
+
+                vec3 d0 = s_d0[j];
+                vec3 d1 = s_d1[j];
+                vec2 g0, h0, g1, h1, g2, h2;
+                eval_gh_pt_shifted(cj + d0, x_eval, r_eval, dnj, k, g0, h0);
+                eval_gh_pt_shifted(cj + d1, x_eval, r_eval, dnj, k, g1, h1);
+                eval_gh_pt_shifted(cj - d0 - d1, x_eval, r_eval, dnj, k, g2, h2);
+                vec2 g_int = g0 + g1 + g2;
+                vec2 h_int = h0 + h1 + h2;
+
+                t0 += cmul(h_int, s_phi0[j]) - cmul(g_int, s_vel0[j]);
+                if (pc.num_rhs > 1u) {
+                    t1 += cmul(h_int, s_phi1[j]) - cmul(g_int, s_vel1[j]);
+                }
+            }
+            acc0 += dvec2(t0);
+            if (pc.num_rhs > 1u) {
+                acc1 += dvec2(t1);
+            }
+        }
+        barrier();
+    }
+
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    if (pc.num_rhs > 1u) {
+        acc1 += subgroupShuffleXor(acc1, 2u);
+        acc1 += subgroupShuffleXor(acc1, 1u);
+    }
+
+    if (valid && lane == 0u) {
+        // Restore exact FP64 exp(i * k * r_eval) phase and multiply by i * rpfact
+        dvec2 phase = cexp_i_f64(pc.k * r_eval_d);
+        dvec2 phi0 = dcmul(acc0, phase);
+        out_pressure[m] = dvec2(-phi0.y * pc.rpfact, phi0.x * pc.rpfact);
+        if (pc.num_rhs > 1u) {
+            dvec2 phi1 = dcmul(acc1, phase);
+            out_pressure[pc.n_eval + m] = dvec2(-phi1.y * pc.rpfact, phi1.x * pc.rpfact);
+        }
+    }
+}

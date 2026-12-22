@@ -1,0 +1,169 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 64) in;
+
+struct ElemGeomF64 {
+    dvec4 v0_area;
+    dvec4 v1_jac;
+    dvec4 v2_thresh2;
+    dvec4 centroid_pad;
+    dvec4 normal_pad;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF64 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer EvalPtsBuf {
+    dvec4 eval_pts[];
+};
+
+layout(std430, binding = 2) readonly buffer SurfPhiBuf {
+    dvec2 surf_phi[];
+};
+
+layout(std430, binding = 3) readonly buffer SurfVelBuf {
+    dvec2 surf_vel[];
+};
+
+layout(std430, binding = 4) writeonly buffer OutPressureBuf {
+    dvec2 out_pressure[];
+};
+
+layout(push_constant) uniform Params {
+    uint n_elem;
+    uint n_eval;
+    uint num_rhs;
+    uint pad;
+    double k;
+    double rpfact;
+} pc;
+
+shared dvec2 s_red0[64];
+shared dvec2 s_red1[64];
+
+const double INV_4PI = 0.07957747154594766788;
+const double INV_HALF_PI = 0.63661977236758134308;
+const double HALF_PI_HI = 1.57079632679489655800;
+const double HALF_PI_LO = 6.12323399573676603587e-17;
+
+const double TR4_S[4] = double[4](1.0 / 3.0, 0.2, 0.6, 0.2);
+const double TR4_T[4] = double[4](1.0 / 3.0, 0.2, 0.2, 0.6);
+const double TR4_W[4] = double[4](-27.0 / 96.0, 25.0 / 96.0, 25.0 / 96.0, 25.0 / 96.0);
+
+dvec2 cmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+dvec2 cexp_i(double angle) {
+    double n = floor(angle * INV_HALF_PI + 0.5);
+    double r = (angle - n * HALF_PI_HI) - n * HALF_PI_LO;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * (4.1666666666666664e-2 + r2 * (-1.3888888888888889e-3
+        + r2 * (2.4801587301587302e-5 + r2 * (-2.7557319223985893e-7
+        + r2 * (2.0876756987868100e-9 - 1.1470745597729725e-11 * r2))))));
+    double s = r * (1.0 + r2 * (-1.6666666666666666e-1 + r2 * (8.3333333333333332e-3
+        + r2 * (-1.9841269841269841e-4 + r2 * (2.7557319223985893e-6
+        + r2 * (-2.5052108385441720e-8 + r2 * (1.6059043836821613e-10
+        - 7.6471637318198165e-13 * r2)))))));
+    int q = int(mod(n, 4.0));
+    if (q < 0) q += 4;
+    if (q == 0) return dvec2(c, s);
+    if (q == 1) return dvec2(-s, c);
+    if (q == 2) return dvec2(-c, -s);
+    return dvec2(s, -c);
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (m >= pc.n_eval) {
+        return;
+    }
+
+    dvec3 x_eval = eval_pts[m].xyz;
+    double k = pc.k;
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+
+    for (uint j = lid; j < pc.n_elem; j += 64u) {
+        ElemGeomF64 el = geom[j];
+        dvec3 diff_c = el.centroid_pad.xyz - x_eval;
+        double r2_c = dot(diff_c, diff_c);
+        dvec3 ny = el.normal_pad.xyz;
+
+        dvec2 g_int = dvec2(0.0);
+        dvec2 h_int = dvec2(0.0);
+
+        dvec3 v0 = el.v0_area.xyz;
+        dvec3 v1 = el.v1_jac.xyz;
+        dvec3 v2 = el.v2_thresh2.xyz;
+
+        if (r2_c >= el.v2_thresh2.w) {
+            double w3 = el.v0_area.w / 3.0;
+            dvec3 qs[3] = dvec3[3](
+                (4.0 * v0 + v1 + v2) * (1.0 / 6.0),
+                (v0 + 4.0 * v1 + v2) * (1.0 / 6.0),
+                (v0 + v1 + 4.0 * v2) * (1.0 / 6.0)
+            );
+            for (int gp = 0; gp < 3; ++gp) {
+                dvec3 diff = qs[gp] - x_eval;
+                double r = sqrt(dot(diff, diff));
+                double inv_r = 1.0 / r;
+                dvec3 u = diff * inv_r;
+                double scale = w3 * inv_r * INV_4PI;
+                dvec2 zg = cexp_i(k * r) * scale;
+                dvec2 dg = cmul(zg, dvec2(-inv_r, k));
+                g_int += zg;
+                h_int += dg * dot(u, ny);
+            }
+        } else {
+            double jac = el.v1_jac.w;
+            for (int gp = 0; gp < 4; ++gp) {
+                double s = TR4_S[gp];
+                double t = TR4_T[gp];
+                double w = 1.0 - s - t;
+                dvec3 y = s * v0 + t * v1 + w * v2;
+                dvec3 diff = y - x_eval;
+                double r = sqrt(dot(diff, diff));
+                double inv_r = 1.0 / r;
+                dvec3 u = diff * inv_r;
+                double scale = (TR4_W[gp] * jac) * inv_r * INV_4PI;
+                dvec2 zg = cexp_i(k * r) * scale;
+                dvec2 dg = cmul(zg, dvec2(-inv_r, k));
+                g_int += zg;
+                h_int += dg * dot(u, ny);
+            }
+        }
+
+        acc0 += cmul(h_int, surf_phi[j]) - cmul(g_int, surf_vel[j]);
+        if (pc.num_rhs > 1u) {
+            acc1 += cmul(h_int, surf_phi[pc.n_elem + j]) - cmul(g_int, surf_vel[pc.n_elem + j]);
+        }
+    }
+
+    s_red0[lid] = acc0;
+    s_red1[lid] = acc1;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_red0[lid] += s_red0[lid + stride];
+            if (pc.num_rhs > 1u) {
+                s_red1[lid] += s_red1[lid + stride];
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        // p = i * rpfact * phi
+        dvec2 p0 = dvec2(-s_red0[0].y * pc.rpfact, s_red0[0].x * pc.rpfact);
+        out_pressure[m] = p0;
+        if (pc.num_rhs > 1u) {
+            dvec2 p1 = dvec2(-s_red1[0].y * pc.rpfact, s_red1[0].x * pc.rpfact);
+            out_pressure[pc.n_eval + m] = p1;
+        }
+    }
+}

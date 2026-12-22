@@ -1,0 +1,79 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Stage 2 reduction of 64 WG partials into h_tmp / h_buf.
+// mode 0: Pass 1 dots + w_norm_before_sq  (dispatch: (basis_len + 1, num_active, 1))
+// mode 1: Pass 1 w_norm_after_sq + flag   (dispatch: (1, num_active, 1))
+// mode 2: Pass 2 dots (accumulate h_buf)  (dispatch: (basis_len, num_active, 1))
+// mode 3: Pass 2 w_norm_after_sq          (dispatch: (1, num_active, 1))
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer PartialsBuf {
+    dvec2 partials[];
+};
+
+layout(std430, binding = 1) buffer HTmpBuf {
+    dvec2 h_tmp[];
+};
+
+layout(std430, binding = 2) buffer HBuf {
+    dvec2 h_buf[];
+};
+
+layout(push_constant) uniform Params {
+    uint basis_len;
+    uint h_stride;      // restart + 4
+    uint p_stride_rhs;  // (restart + 2) * 64
+    uint norm_slot;     // restart
+    uint flag_slot;     // restart + 1
+    uint mode;
+} pc;
+
+shared dvec2 s_red[64];
+
+void main() {
+    uint k_idx = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint h_base = slot * pc.h_stride;
+
+    if (pc.mode >= 2u) {
+        if (h_buf[h_base + pc.flag_slot].x < 0.5) {
+            return;
+        }
+    }
+
+    s_red[lid] = partials[slot * pc.p_stride_rhs + k_idx * 64u + lid];
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_red[lid] += s_red[lid + s];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        dvec2 sum = s_red[0];
+        if (pc.mode == 0u) {
+            if (k_idx == pc.basis_len) {
+                h_buf[h_base + pc.norm_slot].x = sum.x;
+            } else {
+                h_tmp[h_base + k_idx] = sum;
+                h_buf[h_base + k_idx] = sum;
+            }
+        } else if (pc.mode == 1u) {
+            double before_sq = h_buf[h_base + pc.norm_slot].x;
+            double after_sq = sum.x;
+            h_buf[h_base + pc.norm_slot].y = after_sq;
+            double need_reorth = (after_sq < 0.5 * before_sq) ? 1.0 : 0.0;
+            h_buf[h_base + pc.flag_slot] = dvec2(need_reorth, sqrt(max(after_sq, 0.0)));
+        } else if (pc.mode == 2u) {
+            h_tmp[h_base + k_idx] = sum;
+            h_buf[h_base + k_idx] += sum;
+        } else {
+            double after_sq = sum.x;
+            h_buf[h_base + pc.norm_slot].y = after_sq;
+            h_buf[h_base + pc.flag_slot].y = sqrt(max(after_sq, 0.0));
+        }
+    }
+}

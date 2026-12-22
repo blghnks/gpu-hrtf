@@ -1,0 +1,67 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer MultBuf {
+    dvec2 m_in[];
+};
+
+layout(std430, binding = 1) readonly buffer M2lRowPtrBuf {
+    uint m2l_row_ptr[];
+};
+
+layout(std430, binding = 2) readonly buffer M2lSrcBuf {
+    uint m2l_src[];
+};
+
+layout(std430, binding = 3) readonly buffer M2lShiftBuf {
+    uint m2l_shift[];
+};
+
+layout(std430, binding = 4) readonly buffer TranslatorBuf {
+    dvec2 translators[];
+};
+
+layout(std430, binding = 5) writeonly buffer LocalBuf {
+    dvec2 l_out[];
+};
+
+layout(push_constant) uniform Params {
+    uint num_nodes;
+    uint k_dirs;
+    uint num_rhs;
+} pc;
+
+dvec2 cmul(dvec2 a, dvec2 b) {
+    return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+void main() {
+    uint node_id = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    if (node_id >= pc.num_nodes || m >= pc.k_dirs) {
+        return;
+    }
+
+    uint start = m2l_row_ptr[node_id];
+    uint end = m2l_row_ptr[node_id + 1u];
+
+    dvec2 acc0 = dvec2(0.0);
+    dvec2 acc1 = dvec2(0.0);
+
+    for (uint p = start; p < end; ++p) {
+        uint src = m2l_src[p];
+        uint s_idx = m2l_shift[p];
+        dvec2 tr = translators[s_idx * pc.k_dirs + m];
+        acc0 += cmul(tr, m_in[src * pc.k_dirs + m]);
+        if (pc.num_rhs > 1u) {
+            acc1 += cmul(tr, m_in[(pc.num_nodes + src) * pc.k_dirs + m]);
+        }
+    }
+
+    l_out[node_id * pc.k_dirs + m] = acc0;
+    if (pc.num_rhs > 1u) {
+        l_out[(pc.num_nodes + node_id) * pc.k_dirs + m] = acc1;
+    }
+}

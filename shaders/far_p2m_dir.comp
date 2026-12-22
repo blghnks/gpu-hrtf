@@ -1,0 +1,302 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Pass 1 (Active-Only Directional P2M with Spherical Curvature):
+// Dispatched with (num_p2m_jobs, 1, 1), sorted by cluster_idx for L1/L2 reuse of geom/x_in.
+// Computes ONLY the active (cluster, cone) 14-node equivalent dipole moments actually
+// referenced by at least one target workgroup at this frequency.
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SPEC_NUM_RHS = 1u;
+
+struct ElemGeomF32 {
+    vec4 centroid_w3;    // xyz = centroid, w = area / (12*pi)
+    vec4 normal_thresh2; // xyz = normal,   w = thresh_sq
+    vec4 q0_pad;         // xyz = q0 - centroid
+    vec4 q1_pad;         // xyz = q1 - centroid
+};
+
+struct ClusterInfoF32 {
+    vec4 center_radius;   // xyz = centroid center, w = bounding radius
+    vec4 thresh2_w3_meta; // x = max_thresh2, y = max_w3, z = count, w = valid_compress
+    vec4 ax0;
+    vec4 ax1;
+    vec4 ax2;
+    vec4 nodes[14];
+};
+
+struct P2mJobF32 {
+    vec4 dir_invd;    // xyz = average unit target direction d_bar, w = average 1/D (curvature)
+    uint cluster_idx; // index in clusters[]
+    uint elem_start;  // first source element
+    uint chunk_size;  // 64 or 32
+    uint reps;        // 4 (for 256) or 1 (for 64/32)
+};
+
+struct DipoleNodeF32 {
+    vec4 q_re;
+    vec4 q_im;
+};
+
+layout(std430, binding = 0) readonly buffer GeomBuf {
+    ElemGeomF32 geom[];
+};
+
+layout(std430, binding = 1) readonly buffer InVecBuf {
+    dvec2 x_in[];
+};
+
+layout(std430, binding = 2) readonly buffer ClusterInfoBuf {
+    ClusterInfoF32 clusters[];
+};
+
+layout(std430, binding = 3) readonly buffer P2mJobsBuf {
+    P2mJobF32 jobs[];
+};
+
+layout(std430, binding = 4) writeonly buffer QDirBuf {
+    DipoleNodeF32 q_dir[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_jobs;
+    uint q_rhs_stride;
+    float k;
+} pc;
+
+shared float s_t1[64][4];
+shared float s_p0[64][7];
+shared float s_p1[64][7];
+shared float s_M0[60];
+shared float s_M1[60];
+
+const float THRESH_K2_W3_1PT = 0.0011936620731892151;
+
+const float PINV_C0    = -0.08190123;
+const float PINV_C1    =  0.12357022;
+const float PINV_CSQ   =  0.11335814;
+const float PINV_CCR   =  0.20545692;
+const float PINV_F0    =  0.27586830;
+const float PINV_F1    =  0.13465991;
+const float PINV_FDIAG =  0.31021687;
+const float PINV_FOFF  = -0.38182467;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+vec2 phase_factor_3pt(vec3 dir, float k, vec3 d0, vec3 d1) {
+    float p0 = dot(dir, d0) * k;
+    float p1 = dot(dir, d1) * k;
+    float S = fma(p0, p0, fma(p0, p1, p1 * p1));
+    float P = p0 * p1 * (p0 + p1);
+    float re = fma(-S, fma(-S, fma(-S, 9.25925926e-4, 2.77777778e-2), 3.33333333e-1), 1.0)
+             - 1.38888889e-3 * (P * P);
+    float im = P * fma(-S, fma(-S, 4.62962963e-4, 1.38888889e-2), 1.66666667e-1);
+    return vec2(re, im);
+}
+
+vec3 pinv_corner_m0(uint c_off, float sx, float sy, float sz, float sxy, float sxz, float syz) {
+    vec3 m0  = vec3(s_M0[c_off],       s_M0[c_off + 1u],  s_M0[c_off + 2u]);
+    vec3 mx  = vec3(s_M0[6u + c_off],  s_M0[7u + c_off],  s_M0[8u + c_off]);
+    vec3 my  = vec3(s_M0[12u + c_off], s_M0[13u + c_off], s_M0[14u + c_off]);
+    vec3 mz  = vec3(s_M0[18u + c_off], s_M0[19u + c_off], s_M0[20u + c_off]);
+    vec3 sq  = vec3(s_M0[24u + c_off], s_M0[25u + c_off], s_M0[26u + c_off])
+             + vec3(s_M0[30u + c_off], s_M0[31u + c_off], s_M0[32u + c_off])
+             + vec3(s_M0[36u + c_off], s_M0[37u + c_off], s_M0[38u + c_off]);
+    vec3 cr  = sxy * vec3(s_M0[42u + c_off], s_M0[43u + c_off], s_M0[44u + c_off])
+             + sxz * vec3(s_M0[48u + c_off], s_M0[49u + c_off], s_M0[50u + c_off])
+             + syz * vec3(s_M0[54u + c_off], s_M0[55u + c_off], s_M0[56u + c_off]);
+    vec3 lin = sx * mx + sy * my + sz * mz;
+    return PINV_C0 * m0 + PINV_CSQ * sq + PINV_C1 * lin + PINV_CCR * cr;
+}
+
+vec3 pinv_face_m0(uint c_off, uint lin_off, uint sq_off, float s_f1) {
+    vec3 m0  = vec3(s_M0[c_off],       s_M0[c_off + 1u],  s_M0[c_off + 2u]);
+    vec3 sq  = vec3(s_M0[24u + c_off], s_M0[25u + c_off], s_M0[26u + c_off])
+             + vec3(s_M0[30u + c_off], s_M0[31u + c_off], s_M0[32u + c_off])
+             + vec3(s_M0[36u + c_off], s_M0[37u + c_off], s_M0[38u + c_off]);
+    vec3 msq = vec3(s_M0[sq_off + c_off],  s_M0[sq_off + c_off + 1u],  s_M0[sq_off + c_off + 2u]);
+    vec3 mln = vec3(s_M0[lin_off + c_off], s_M0[lin_off + c_off + 1u], s_M0[lin_off + c_off + 2u]);
+    return PINV_F0 * m0 + PINV_FOFF * sq + (PINV_FDIAG - PINV_FOFF) * msq + s_f1 * mln;
+}
+
+vec3 pinv_corner_m1(uint c_off, float sx, float sy, float sz, float sxy, float sxz, float syz) {
+    vec3 m0  = vec3(s_M1[c_off],       s_M1[c_off + 1u],  s_M1[c_off + 2u]);
+    vec3 mx  = vec3(s_M1[6u + c_off],  s_M1[7u + c_off],  s_M1[8u + c_off]);
+    vec3 my  = vec3(s_M1[12u + c_off], s_M1[13u + c_off], s_M1[14u + c_off]);
+    vec3 mz  = vec3(s_M1[18u + c_off], s_M1[19u + c_off], s_M1[20u + c_off]);
+    vec3 sq  = vec3(s_M1[24u + c_off], s_M1[25u + c_off], s_M1[26u + c_off])
+             + vec3(s_M1[30u + c_off], s_M1[31u + c_off], s_M1[32u + c_off])
+             + vec3(s_M1[36u + c_off], s_M1[37u + c_off], s_M1[38u + c_off]);
+    vec3 cr  = sxy * vec3(s_M1[42u + c_off], s_M1[43u + c_off], s_M1[44u + c_off])
+             + sxz * vec3(s_M1[48u + c_off], s_M1[49u + c_off], s_M1[50u + c_off])
+             + syz * vec3(s_M1[54u + c_off], s_M1[55u + c_off], s_M1[56u + c_off]);
+    vec3 lin = sx * mx + sy * my + sz * mz;
+    return PINV_C0 * m0 + PINV_CSQ * sq + PINV_C1 * lin + PINV_CCR * cr;
+}
+
+vec3 pinv_face_m1(uint c_off, uint lin_off, uint sq_off, float s_f1) {
+    vec3 m0  = vec3(s_M1[c_off],       s_M1[c_off + 1u],  s_M1[c_off + 2u]);
+    vec3 sq  = vec3(s_M1[24u + c_off], s_M1[25u + c_off], s_M1[26u + c_off])
+             + vec3(s_M1[30u + c_off], s_M1[31u + c_off], s_M1[32u + c_off])
+             + vec3(s_M1[36u + c_off], s_M1[37u + c_off], s_M1[38u + c_off]);
+    vec3 msq = vec3(s_M1[sq_off + c_off],  s_M1[sq_off + c_off + 1u],  s_M1[sq_off + c_off + 2u]);
+    vec3 mln = vec3(s_M1[lin_off + c_off], s_M1[lin_off + c_off + 1u], s_M1[lin_off + c_off + 2u]);
+    return PINV_F0 * m0 + PINV_FOFF * sq + (PINV_FDIAG - PINV_FOFF) * msq + s_f1 * mln;
+}
+
+void main() {
+    uint job_id = gl_WorkGroupID.x;
+    if (job_id >= pc.num_jobs) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x;
+
+    P2mJobF32 job = jobs[job_id];
+    uint c_idx = job.cluster_idx;
+    vec3 cS = clusters[c_idx].center_radius.xyz;
+    vec4 ax0 = clusters[c_idx].ax0;
+    vec4 ax1 = clusters[c_idx].ax1;
+    vec4 ax2 = clusters[c_idx].ax2;
+    float k = pc.k;
+    bool use_1pt = (k * k * clusters[c_idx].thresh2_w3_meta.y) < THRESH_K2_W3_1PT;
+    vec3 d_hat = job.dir_invd.xyz;
+    float half_inv_d = 0.5 * job.dir_invd.w;
+
+    uint d_idx = lid / 6u;
+    uint comp = lid - d_idx * 6u;
+    uint ia = 0u;
+    uint ib = 0u;
+    if (d_idx == 1u) { ia = 0u; ib = 1u; }
+    else if (d_idx == 2u) { ia = 0u; ib = 2u; }
+    else if (d_idx == 3u) { ia = 0u; ib = 3u; }
+    else if (d_idx == 4u) { ia = 1u; ib = 1u; }
+    else if (d_idx == 5u) { ia = 2u; ib = 2u; }
+    else if (d_idx == 6u) { ia = 3u; ib = 3u; }
+    else if (d_idx == 7u) { ia = 1u; ib = 2u; }
+    else if (d_idx == 8u) { ia = 1u; ib = 3u; }
+    else if (d_idx == 9u) { ia = 2u; ib = 3u; }
+
+    float m0 = 0.0;
+    float m1 = 0.0;
+    for (uint q = 0u; q < job.reps; ++q) {
+        if (lid < job.chunk_size) {
+            uint j_idx = job.elem_start + q * job.chunk_size + lid;
+            vec4 cw = geom[j_idx].centroid_w3;
+            vec3 nj = geom[j_idx].normal_thresh2.xyz;
+            vec3 rel = cw.xyz - cS;
+            s_t1[lid][0] = 1.0;
+            s_t1[lid][1] = dot(ax0.xyz, rel) + ax0.w;
+            s_t1[lid][2] = dot(ax1.xyz, rel) + ax1.w;
+            s_t1[lid][3] = dot(ax2.xyz, rel) + ax2.w;
+
+            float proj = dot(d_hat, rel);
+            float perp2 = max(dot(rel, rel) - proj * proj, 0.0);
+            float phi_j = k * fma(half_inv_d, perp2, proj);
+            vec2 ph = vec2(cos(phi_j), sin(phi_j));
+            if (!use_1pt) {
+                vec2 ff = phase_factor_3pt(d_hat, k, geom[j_idx].q0_pad.xyz, geom[j_idx].q1_pad.xyz);
+                ph = cmul(ph, ff);
+            }
+            float w_full = 3.0 * cw.w;
+            vec2 z0 = cmul(ph, vec2(x_in[j_idx]) * w_full);
+            vec3 p0_re = nj * z0.x;
+            vec3 p0_im = nj * z0.y;
+            s_p0[lid][0] = p0_re.x;
+            s_p0[lid][1] = p0_re.y;
+            s_p0[lid][2] = p0_re.z;
+            s_p0[lid][3] = p0_im.x;
+            s_p0[lid][4] = p0_im.y;
+            s_p0[lid][5] = p0_im.z;
+
+            if (SPEC_NUM_RHS > 1u) {
+                vec2 z1 = cmul(ph, vec2(x_in[pc.n + j_idx]) * w_full);
+                vec3 p1_re = nj * z1.x;
+                vec3 p1_im = nj * z1.y;
+                s_p1[lid][0] = p1_re.x;
+                s_p1[lid][1] = p1_re.y;
+                s_p1[lid][2] = p1_re.z;
+                s_p1[lid][3] = p1_im.x;
+                s_p1[lid][4] = p1_im.y;
+                s_p1[lid][5] = p1_im.z;
+            }
+        }
+        barrier();
+
+        if (lid < 60u) {
+            for (uint j = 0u; j < job.chunk_size; j += 4u) {
+                float mon0 = s_t1[j][ia]      * s_t1[j][ib];
+                float mon1 = s_t1[j + 1u][ia] * s_t1[j + 1u][ib];
+                float mon2 = s_t1[j + 2u][ia] * s_t1[j + 2u][ib];
+                float mon3 = s_t1[j + 3u][ia] * s_t1[j + 3u][ib];
+                m0 = fma(mon0, s_p0[j][comp], m0);
+                m0 = fma(mon1, s_p0[j + 1u][comp], m0);
+                m0 = fma(mon2, s_p0[j + 2u][comp], m0);
+                m0 = fma(mon3, s_p0[j + 3u][comp], m0);
+                if (SPEC_NUM_RHS > 1u) {
+                    m1 = fma(mon0, s_p1[j][comp], m1);
+                    m1 = fma(mon1, s_p1[j + 1u][comp], m1);
+                    m1 = fma(mon2, s_p1[j + 2u][comp], m1);
+                    m1 = fma(mon3, s_p1[j + 3u][comp], m1);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (lid < 60u) {
+        s_M0[lid] = m0;
+        if (SPEC_NUM_RHS > 1u) {
+            s_M1[lid] = m1;
+        }
+    }
+    barrier();
+
+    if (lid < 14u) {
+        vec3 rel_m = clusters[c_idx].nodes[lid].xyz - cS;
+        float proj_m = dot(d_hat, rel_m);
+        float perp2_m = max(dot(rel_m, rel_m) - proj_m * proj_m, 0.0);
+        float phi_m = k * fma(half_inv_d, perp2_m, proj_m);
+        float cn = cos(phi_m);
+        float sn = -sin(phi_m);
+
+        vec3 qr0, qi0, qr1, qi1;
+        if (lid < 8u) {
+            float sx = ((lid & 4u) != 0u) ? 1.0 : -1.0;
+            float sy = ((lid & 2u) != 0u) ? 1.0 : -1.0;
+            float sz = ((lid & 1u) != 0u) ? 1.0 : -1.0;
+            float sxy = sx * sy;
+            float sxz = sx * sz;
+            float syz = sy * sz;
+            qr0 = pinv_corner_m0(0u, sx, sy, sz, sxy, sxz, syz);
+            qi0 = pinv_corner_m0(3u, sx, sy, sz, sxy, sxz, syz);
+            if (SPEC_NUM_RHS > 1u) {
+                qr1 = pinv_corner_m1(0u, sx, sy, sz, sxy, sxz, syz);
+                qi1 = pinv_corner_m1(3u, sx, sy, sz, sxy, sxz, syz);
+            }
+        } else {
+            uint fidx = lid - 8u;
+            uint ax = fidx >> 1u;
+            float s_f1 = (((fidx & 1u) != 0u) ? 1.0 : -1.0) * PINV_F1;
+            uint lin_off = (1u + ax) * 6u;
+            uint sq_off = (4u + ax) * 6u;
+            qr0 = pinv_face_m0(0u, lin_off, sq_off, s_f1);
+            qi0 = pinv_face_m0(3u, lin_off, sq_off, s_f1);
+            if (SPEC_NUM_RHS > 1u) {
+                qr1 = pinv_face_m1(0u, lin_off, sq_off, s_f1);
+                qi1 = pinv_face_m1(3u, lin_off, sq_off, s_f1);
+            }
+        }
+
+        uint out_base = job_id * 14u + lid;
+        q_dir[out_base].q_re = vec4(cn * qr0 - sn * qi0, 0.0);
+        q_dir[out_base].q_im = vec4(cn * qi0 + sn * qr0, 0.0);
+        if (SPEC_NUM_RHS > 1u) {
+            uint out1 = pc.q_rhs_stride + out_base;
+            q_dir[out1].q_re = vec4(cn * qr1 - sn * qi1, 0.0);
+            q_dir[out1].q_im = vec4(cn * qi1 + sn * qr1, 0.0);
+        }
+    }
+}

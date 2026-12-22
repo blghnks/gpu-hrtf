@@ -1,0 +1,82 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// 8 threads per row (8 rows per 64-thread workgroup) for 100% coalesced CSR reads!
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer RowPtrBuf {
+    uint row_ptr[];
+};
+
+layout(std430, binding = 1) readonly buffer ColIdxBuf {
+    uint col_idx[];
+};
+
+layout(std430, binding = 2) readonly buffer ValsBuf {
+    dvec2 vals[];
+};
+
+layout(std430, binding = 3) readonly buffer OrigXBuf {
+    dvec2 x_orig[];
+};
+
+layout(std430, binding = 4) readonly buffer CurZBuf {
+    dvec2 z_cur[];
+};
+
+layout(std430, binding = 5) writeonly buffer OutResBuf {
+    dvec2 r_out[];
+};
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint num_rhs;
+} pc;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 7u;
+    uint row = gl_WorkGroupID.x * 8u + (lid >> 3u);
+    if (row >= pc.n) {
+        return;
+    }
+
+    uint start = row_ptr[row];
+    uint end = row_ptr[row + 1u];
+
+    vec2 acc0 = vec2(0.0);
+    vec2 acc1 = vec2(0.0);
+
+    for (uint p = start + lane; p < end; p += 8u) {
+        uint col = col_idx[p];
+        vec2 a = vec2(vals[p]);
+        acc0 += cmul(a, vec2(z_cur[col]));
+        if (pc.num_rhs > 1u) {
+            acc1 += cmul(a, vec2(z_cur[pc.n + col]));
+        }
+    }
+
+    // Sub-warp 8-wide butterfly reduction (zero LDS, zero barriers!)
+    acc0 += subgroupShuffleXor(acc0, 4u);
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc0 += subgroupShuffleXor(acc0, 1u);
+
+    if (pc.num_rhs > 1u) {
+        acc1 += subgroupShuffleXor(acc1, 4u);
+        acc1 += subgroupShuffleXor(acc1, 2u);
+        acc1 += subgroupShuffleXor(acc1, 1u);
+    }
+
+    if (lane == 0u) {
+        r_out[row] = x_orig[row] - dvec2(acc0);
+        if (pc.num_rhs > 1u) {
+            r_out[pc.n + row] = x_orig[pc.n + row] - dvec2(acc1);
+        }
+    }
+}
