@@ -1082,6 +1082,41 @@ impl GpuBuffer {
         })
     }
 
+    unsafe fn create_staging(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, GpuError> {
+        let alloc_size = size.max(16);
+        let info = vk::BufferCreateInfo::default()
+            .size(alloc_size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = device.create_buffer(&info, None)?;
+        let req = device.get_buffer_memory_requirements(buffer);
+
+        let mem_idx = find_staging_memory_type(mem_props, req.memory_type_bits).ok_or_else(|| {
+            GpuError::UnsupportedFeature("No compatible Vulkan staging memory type".into())
+        })?;
+
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx);
+        let memory = device.allocate_memory(&alloc, None)?;
+        device.bind_buffer_memory(buffer, memory, 0)?;
+
+        let mapped =
+            device.map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())? as *mut u8;
+
+        Ok(Self {
+            buffer,
+            memory,
+            size: alloc_size,
+            mapped,
+        })
+    }
+
     fn is_mapped(&self) -> bool {
         !self.mapped.is_null()
     }
@@ -1208,7 +1243,7 @@ struct MeshGpuResources {
     pattern: Option<NearFieldPattern>,
     geom_f32: GpuBuffer,
     tile_info_f32: GpuBuffer,
-    clusters_host: Vec<ClusterInfoF32>,
+    clusters_host: std::sync::Arc<Vec<ClusterInfoF32>>,
     p2m_jobs_buf: GpuBuffer,
     q_dir_f32: GpuBuffer,
     tgt_comp_ptr_buf: GpuBuffer,
@@ -1452,6 +1487,7 @@ struct GmresGpuResources {
     partials: GpuBuffer,
     h_tmp: GpuBuffer,
     h_buf: GpuBuffer,
+    h_staging: Option<GpuBuffer>,
     desc_pool: vk::DescriptorPool,
     ds_dot: vk::DescriptorSet,
     ds_reduce: vk::DescriptorSet,
@@ -1469,6 +1505,9 @@ impl GmresGpuResources {
         self.partials.destroy(device);
         self.h_tmp.destroy(device);
         self.h_buf.destroy(device);
+        if let Some(mut stg) = self.h_staging.take() {
+            stg.destroy(device);
+        }
     }
 }
 
@@ -1485,6 +1524,8 @@ pub struct VulkanBackend {
     timings: BackendTimings,
     vram_allocated_bytes: std::cell::Cell<u64>,
     vram_peak_bytes: std::cell::Cell<u64>,
+    staging: std::cell::RefCell<Option<GpuBuffer>>,
+    max_workgroup_count_x: u32,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     pipe_far_f32: [ComputePipe; 4],
@@ -1518,6 +1559,8 @@ pub struct VulkanBackend {
     all_rigid: bool,
     last_precision: PrecisionMode,
     near_precision: PrecisionMode,
+    use_mlfmm_next: bool,
+    prefetched_plan: Option<(f64, std::thread::JoinHandle<FarPlanHost>)>,
 }
 
 impl VulkanBackend {
@@ -1786,6 +1829,8 @@ impl VulkanBackend {
                 timings: BackendTimings::default(),
                 vram_allocated_bytes: std::cell::Cell::new(0),
                 vram_peak_bytes: std::cell::Cell::new(0),
+                staging: std::cell::RefCell::new(None),
+                max_workgroup_count_x: props.limits.max_compute_work_group_count[0],
                 mem_props,
                 info,
                 pipe_far_f32,
@@ -1819,6 +1864,8 @@ impl VulkanBackend {
                 all_rigid: true,
                 last_precision: PrecisionMode::Mixed,
                 near_precision: PrecisionMode::Fp64,
+                use_mlfmm_next: false,
+                prefetched_plan: None,
             })
         }
     }
@@ -1885,6 +1932,31 @@ impl VulkanBackend {
         Ok(buf)
     }
 
+    unsafe fn with_staging<F>(&self, min_bytes: usize, f: F) -> Result<(), GpuError>
+    where
+        F: FnOnce(&GpuBuffer) -> Result<(), GpuError>,
+    {
+        let mut slot = self.staging.borrow_mut();
+        let need_realloc = match slot.as_ref() {
+            Some(buf) => (buf.size as usize) < min_bytes,
+            None => true,
+        };
+        if need_realloc {
+            if let Some(mut old) = slot.take() {
+                old.destroy(&self.device);
+            }
+            let cap = min_bytes.next_power_of_two().max(64 * 1024);
+            let buf = GpuBuffer::create_staging(
+                &self.device,
+                &self.mem_props,
+                cap as vk::DeviceSize,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            )?;
+            *slot = Some(buf);
+        }
+        f(slot.as_ref().unwrap())
+    }
+
     unsafe fn upload_bytes_offset(
         &self,
         dst: &GpuBuffer,
@@ -1898,49 +1970,20 @@ impl VulkanBackend {
             ptr::copy_nonoverlapping(data.as_ptr(), dst.mapped.add(byte_offset), data.len());
             return Ok(());
         }
-        let mut staging = GpuBuffer::create(
-            &self.device,
-            &self.mem_props,
-            data.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-        )?;
-        ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped, data.len());
-        self.submit_one_shot(|dev, cmd| {
-            let region = vk::BufferCopy::default()
-                .src_offset(0)
-                .dst_offset(byte_offset as vk::DeviceSize)
-                .size(data.len() as vk::DeviceSize);
-            dev.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &[region]);
-        })?;
-        staging.destroy(&self.device);
-        Ok(())
+        self.with_staging(data.len(), |staging| {
+            ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped, data.len());
+            self.submit_one_shot(|dev, cmd| {
+                let region = vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(byte_offset as vk::DeviceSize)
+                    .size(data.len() as vk::DeviceSize);
+                dev.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &[region]);
+            })
+        })
     }
 
     unsafe fn upload_bytes(&self, dst: &GpuBuffer, data: &[u8]) -> Result<(), GpuError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if dst.is_mapped() {
-            ptr::copy_nonoverlapping(data.as_ptr(), dst.mapped, data.len());
-            return Ok(());
-        }
-        let mut staging = GpuBuffer::create(
-            &self.device,
-            &self.mem_props,
-            data.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-        )?;
-        ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped, data.len());
-        self.submit_one_shot(|dev, cmd| {
-            let region = vk::BufferCopy::default().size(data.len() as vk::DeviceSize);
-            dev.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &[region]);
-        })?;
-        staging.destroy(&self.device);
-        Ok(())
+        self.upload_bytes_offset(dst, 0, data)
     }
 
     unsafe fn download_bytes(&self, src: &GpuBuffer, out: &mut [u8]) -> Result<(), GpuError> {
@@ -1951,21 +1994,14 @@ impl VulkanBackend {
             ptr::copy_nonoverlapping(src.mapped, out.as_mut_ptr(), out.len());
             return Ok(());
         }
-        let mut staging = GpuBuffer::create(
-            &self.device,
-            &self.mem_props,
-            out.len() as vk::DeviceSize,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-        )?;
-        self.submit_one_shot(|dev, cmd| {
-            let region = vk::BufferCopy::default().size(out.len() as vk::DeviceSize);
-            dev.cmd_copy_buffer(cmd, src.buffer, staging.buffer, &[region]);
-        })?;
-        ptr::copy_nonoverlapping(staging.mapped, out.as_mut_ptr(), out.len());
-        staging.destroy(&self.device);
-        Ok(())
+        self.with_staging(out.len(), |staging| {
+            self.submit_one_shot(|dev, cmd| {
+                let region = vk::BufferCopy::default().size(out.len() as vk::DeviceSize);
+                dev.cmd_copy_buffer(cmd, src.buffer, staging.buffer, &[region]);
+            })?;
+            ptr::copy_nonoverlapping(staging.mapped, out.as_mut_ptr(), out.len());
+            Ok(())
+        })
     }
 
     unsafe fn submit_one_shot<F>(&self, record: F) -> Result<(), GpuError>
@@ -2661,6 +2697,9 @@ impl ComputeBackend for VulkanBackend {
                 self.track_free(old_fmm.total_bytes());
                 old_fmm.destroy(&self.device);
             }
+            if let Some((_, handle)) = self.prefetched_plan.take() {
+                let _ = handle.join();
+            }
             if let Some(mut old) = self.mesh_res.take() {
                 self.device.device_wait_idle()?;
                 self.track_free(old.total_bytes());
@@ -3134,7 +3173,7 @@ impl ComputeBackend for VulkanBackend {
                 pattern: if bs > 32 { Some(near.clone()) } else { None },
                 geom_f32,
                 tile_info_f32,
-                clusters_host: tile_info_host,
+                clusters_host: std::sync::Arc::new(tile_info_host),
                 p2m_jobs_buf,
                 q_dir_f32,
                 tgt_comp_ptr_buf,
@@ -3204,6 +3243,7 @@ impl ComputeBackend for VulkanBackend {
     }
 
     fn assemble_frequency(&mut self, bcs: &[BoundaryCondition], k: f64) -> Result<(), GpuError> {
+        let prefetched = self.prefetched_plan.take();
         let mut res = self
             .mesh_res
             .take()
@@ -3213,16 +3253,53 @@ impl ComputeBackend for VulkanBackend {
             .iter()
             .all(|bc| matches!(bc, BoundaryCondition::Velocity(_)));
 
-        let far_plan = if self.all_rigid {
-            Some(build_far_plan_host(
-                res.n,
-                res.block_size,
-                &res.clusters_host,
-                k,
-            ))
+        let far_plan = if self.all_rigid && !self.use_mlfmm_next {
+            match prefetched {
+                Some((pk, handle)) if (pk - k).abs() <= 1e-12 => match handle.join() {
+                    Ok(plan) => Some(plan),
+                    Err(_) => Some(build_far_plan_host(
+                        res.n,
+                        res.block_size,
+                        &res.clusters_host,
+                        k,
+                    )),
+                },
+                Some((_, handle)) => {
+                    let _ = handle.join();
+                    Some(build_far_plan_host(
+                        res.n,
+                        res.block_size,
+                        &res.clusters_host,
+                        k,
+                    ))
+                }
+                None => Some(build_far_plan_host(
+                    res.n,
+                    res.block_size,
+                    &res.clusters_host,
+                    k,
+                )),
+            }
         } else {
+            if let Some((_, handle)) = prefetched {
+                let _ = handle.join();
+            }
             None
         };
+        if let Some(plan) = &far_plan {
+            let max_wg = self.max_workgroup_count_x as usize;
+            let peak_wg = plan
+                .p2m_jobs
+                .len()
+                .max(plan.tgt_m2l_bins.len())
+                .max(res.n.div_ceil(8));
+            if peak_wg > max_wg {
+                self.mesh_res = Some(res);
+                return Err(GpuError::UnsupportedFeature(format!(
+                    "Dispatch workgroup count {peak_wg} exceeds device maxComputeWorkGroupCount[0] ({max_wg})"
+                )));
+            }
+        }
 
         if let Some(plan) = &far_plan {
             let need_jobs = plan.p2m_jobs.len().max(1);
@@ -3894,6 +3971,9 @@ impl ComputeBackend for VulkanBackend {
         unsafe {
             if let Some(mut old_fmm) = self.mlfmm_res.take() {
                 let _ = self.device.device_wait_idle();
+            if let Some((_, handle)) = self.prefetched_plan.take() {
+                let _ = handle.join();
+            }
                 self.track_free(old_fmm.total_bytes());
                 old_fmm.destroy(&self.device);
             }
@@ -4329,6 +4409,33 @@ impl ComputeBackend for VulkanBackend {
 
     fn set_precision(&mut self, precision: PrecisionMode) {
         self.near_precision = precision;
+        self.last_precision = precision;
+    }
+
+    fn set_use_mlfmm(&mut self, use_mlfmm: bool) {
+        self.use_mlfmm_next = use_mlfmm;
+    }
+
+    fn prefetch_far_plan(&mut self, k: f64) {
+        if self.use_mlfmm_next || !self.all_rigid {
+            return;
+        }
+        if let Some((pk, _)) = &self.prefetched_plan {
+            if (*pk - k).abs() <= 1e-12 {
+                return;
+            }
+        }
+        if let Some((_, old)) = self.prefetched_plan.take() {
+            let _ = old.join();
+        }
+        if let Some(res) = &self.mesh_res {
+            let n = res.n;
+            let block_size = res.block_size;
+            let clusters = std::sync::Arc::clone(&res.clusters_host);
+            let handle =
+                std::thread::spawn(move || build_far_plan_host(n, block_size, &clusters, k));
+            self.prefetched_plan = Some((k, handle));
+        }
     }
 
     fn timings(&self) -> BackendTimings {
@@ -4380,12 +4487,22 @@ impl ComputeBackend for VulkanBackend {
                 let res = self.mesh_res.as_ref().unwrap();
                 let v_stride_rhs = (restart + 1) * n;
                 let h_stride = restart + 4;
-                let p_stride_rhs = (restart + 2) * 64;
+                let p_stride_rhs = (restart + 2) * 256;
 
                 let v_basis = self.alloc_storage(max_rhs * v_stride_rhs * 16)?;
                 let partials = self.alloc_storage(2 * p_stride_rhs * 16)?;
                 let h_tmp = self.alloc_storage(2 * h_stride * 16)?;
                 let h_buf = self.alloc_readback(2 * h_stride * 16)?;
+                let h_staging = if !h_buf.is_mapped() {
+                    Some(GpuBuffer::create_staging(
+                        &self.device,
+                        &self.mem_props,
+                        (2 * h_stride * 16) as vk::DeviceSize,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                    )?)
+                } else {
+                    None
+                };
 
                 let pool_sizes = [vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -4420,6 +4537,7 @@ impl ComputeBackend for VulkanBackend {
                     partials,
                     h_tmp,
                     h_buf,
+                    h_staging,
                     desc_pool,
                     ds_dot,
                     ds_reduce,
@@ -4467,7 +4585,7 @@ impl ComputeBackend for VulkanBackend {
         let basis_len = (j + 1) as u32;
         let v_stride_rhs = ((g.restart + 1) * n) as u32;
         let h_stride = (g.restart + 4) as u32;
-        let p_stride_rhs = ((g.restart + 2) * 64) as u32;
+        let p_stride_rhs = ((g.restart + 2) * 256) as u32;
         let norm_slot = g.restart as u32;
         let flag_slot = (g.restart + 1) as u32;
 
@@ -4646,7 +4764,7 @@ impl ComputeBackend for VulkanBackend {
                     0,
                     bytemuck::bytes_of(&dot1_push),
                 );
-                dev.cmd_dispatch(cmd, 64, basis_len + 1, num_rhs as u32);
+                dev.cmd_dispatch(cmd, 256, basis_len + 1, num_rhs as u32);
                 sync(dev, cmd);
 
                 let red0_push = GmresReducePush {
@@ -4712,7 +4830,7 @@ impl ComputeBackend for VulkanBackend {
                     0,
                     bytemuck::bytes_of(&axpy1_push),
                 );
-                dev.cmd_dispatch(cmd, 64, num_rhs as u32, 1);
+                dev.cmd_dispatch(cmd, 256, num_rhs as u32, 1);
                 sync(dev, cmd);
 
                 let red1_push = GmresReducePush {
@@ -4771,7 +4889,7 @@ impl ComputeBackend for VulkanBackend {
                     0,
                     bytemuck::bytes_of(&dot2_push),
                 );
-                dev.cmd_dispatch(cmd, 64, basis_len, num_rhs as u32);
+                dev.cmd_dispatch(cmd, 256, basis_len, num_rhs as u32);
                 sync(dev, cmd);
 
                 let red2_push = GmresReducePush {
@@ -4825,7 +4943,7 @@ impl ComputeBackend for VulkanBackend {
                     0,
                     bytemuck::bytes_of(&axpy2_push),
                 );
-                dev.cmd_dispatch(cmd, 64, num_rhs as u32, 1);
+                dev.cmd_dispatch(cmd, 256, num_rhs as u32, 1);
                 sync(dev, cmd);
 
                 let red3_push = GmresReducePush {
@@ -4886,16 +5004,37 @@ impl ComputeBackend for VulkanBackend {
                 if qp != vk::QueryPool::null() {
                     dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 4);
                 }
+                if let Some(ref h_stg) = g.h_staging {
+                    let xfer_barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[xfer_barrier],
+                        &[],
+                        &[],
+                    );
+                    let copy_bytes =
+                        (num_rhs * (h_stride as usize) * size_of::<Complex64>()) as vk::DeviceSize;
+                    let region = vk::BufferCopy::default().size(copy_bytes);
+                    dev.cmd_copy_buffer(cmd, g.h_buf.buffer, h_stg.buffer, &[region]);
+                }
             })?;
 
-            // Download tiny Hessenberg scalar buffer (~1-2 KB!)
+            // Read tiny Hessenberg scalar buffer (~1-2 KB!) directly from mapped memory (0 submits, 0 allocs)
             let total_h_elems = num_rhs * (h_stride as usize);
             let mut h_host = vec![Complex64::new(0.0, 0.0); total_h_elems];
-            let h_bytes = std::slice::from_raw_parts_mut(
-                h_host.as_mut_ptr() as *mut u8,
-                total_h_elems * size_of::<Complex64>(),
-            );
-            self.download_bytes(&g.h_buf, h_bytes)?;
+            let h_byte_len = total_h_elems * size_of::<Complex64>();
+            if let Some(ref h_stg) = g.h_staging {
+                ptr::copy_nonoverlapping(h_stg.mapped, h_host.as_mut_ptr() as *mut u8, h_byte_len);
+            } else {
+                let h_bytes =
+                    std::slice::from_raw_parts_mut(h_host.as_mut_ptr() as *mut u8, h_byte_len);
+                self.download_bytes(&g.h_buf, h_bytes)?;
+            }
 
             for (slot, out) in h_cols_out.iter_mut().enumerate().take(num_rhs) {
                 let base = slot * (h_stride as usize);
@@ -4909,11 +5048,14 @@ impl ComputeBackend for VulkanBackend {
             let blk_ms = self.ts_ms(ts[0], ts[1]);
             let far_ms = self.ts_ms(ts[1], ts[2]);
             let spmv_ms = self.ts_ms(ts[2], ts[3]);
+            let gmres_ms = self.ts_ms(ts[3], ts[4]);
             let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
             self.timings.block_jacobi_gpu_ms += blk_ms;
             self.timings.far_matvec_gpu_ms += far_ms;
             self.timings.spmv_gpu_ms += spmv_ms;
-            self.timings.matvec_xfer_sync_ms += (wall_ms - blk_ms - far_ms - spmv_ms).max(0.0);
+            self.timings.gmres_gpu_ms += gmres_ms;
+            self.timings.matvec_xfer_sync_ms +=
+                (wall_ms - blk_ms - far_ms - spmv_ms - gmres_ms).max(0.0);
             self.timings.matvec_calls += 1;
         }
 
@@ -4960,7 +5102,7 @@ impl ComputeBackend for VulkanBackend {
                 basis_len: max_k as u32,
                 v_stride_rhs: ((g.restart + 1) * n) as u32,
                 h_stride: h_stride as u32,
-                p_stride_rhs: ((g.restart + 2) * 64) as u32,
+                p_stride_rhs: ((g.restart + 2) * 256) as u32,
                 flag_slot: (g.restart + 1) as u32,
                 rhs_map_0,
                 rhs_map_1,
@@ -5020,6 +5162,9 @@ impl Drop for VulkanBackend {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some((_, handle)) = self.prefetched_plan.take() {
+                let _ = handle.join();
+            }
             if let Some(mut gmres) = self.gmres_res.take() {
                 gmres.destroy(&self.device);
             }
@@ -5028,6 +5173,9 @@ impl Drop for VulkanBackend {
             }
             if let Some(mut res) = self.mesh_res.take() {
                 res.destroy(&self.device);
+            }
+            if let Some(mut stg) = self.staging.borrow_mut().take() {
+                stg.destroy(&self.device);
             }
             for p in &self.pipe_far_f32 {
                 p.destroy(&self.device);
@@ -5070,6 +5218,44 @@ impl Drop for VulkanBackend {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+fn find_staging_memory_type(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> Option<u32> {
+    let host_vis = vk::MemoryPropertyFlags::HOST_VISIBLE;
+    let host_coh = host_vis | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let host_cached = host_coh | vk::MemoryPropertyFlags::HOST_CACHED;
+    let dev_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+
+    // Prefer host-cached system RAM (excluding DEVICE_LOCAL BAR1 on discrete GPUs).
+    let tiers = [
+        (host_cached, dev_local),
+        (host_coh, dev_local),
+        (host_cached, vk::MemoryPropertyFlags::empty()),
+        (host_coh, vk::MemoryPropertyFlags::empty()),
+        (host_vis, vk::MemoryPropertyFlags::empty()),
+    ];
+    for (req, forbid) in tiers {
+        let mut best: Option<(u32, u64)> = None;
+        for i in 0..mem_props.memory_type_count {
+            if (type_bits & (1 << i)) == 0 {
+                continue;
+            }
+            let mt = mem_props.memory_types[i as usize];
+            if mt.property_flags.contains(req) && !mt.property_flags.intersects(forbid) {
+                let heap_size = mem_props.memory_heaps[mt.heap_index as usize].size;
+                if best.is_none_or(|(_, s)| heap_size > s) {
+                    best = Some((i, heap_size));
+                }
+            }
+        }
+        if let Some((idx, _)) = best {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn find_memory_type(

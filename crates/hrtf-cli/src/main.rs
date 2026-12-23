@@ -277,7 +277,26 @@ fn execute_with_surface_cache(
     multi_ear: bool,
     quiet: bool,
 ) -> Result<SimulationOutput> {
-    let log_progress = |step: usize, total: usize, t: &hrtf_solver::FrequencyTelemetry, cached: bool| {
+    let max_iters = opts.max_iters;
+    let tol = opts.tolerance;
+    let mut unconverged_count = 0usize;
+    let mut max_unconverged_res = 0.0_f64;
+    let mut log_progress = |step: usize, total: usize, t: &hrtf_solver::FrequencyTelemetry, cached: bool| {
+        if !cached {
+            for (r_idx, (&iters, &res)) in t.iterations.iter().zip(&t.rel_residuals).enumerate() {
+                if iters >= max_iters || res > tol * 1.05 || !res.is_finite() {
+                    unconverged_count += 1;
+                    if res > max_unconverged_res {
+                        max_unconverged_res = res;
+                    }
+                    let lbl = progress_prefix.unwrap_or(ear_tag);
+                    eprintln!(
+                        "  WARNING [{lbl} {step:3}/{total}] f={:7.1} Hz rhs={r_idx} did NOT converge: iters={iters}/{max_iters}, rel_res={res:.3e} (tol={tol:.1e})",
+                        t.frequency
+                    );
+                }
+            }
+        }
         if quiet {
             return;
         }

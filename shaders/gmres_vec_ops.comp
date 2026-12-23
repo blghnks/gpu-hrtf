@@ -69,7 +69,7 @@ void main() {
         uint w_base = slot * pc.n;
         uint v_rhs_base = rhs_id * pc.v_stride_rhs;
         double sq = 0.0;
-        for (uint i = wid_x * 256u + lid; i < pc.n; i += 64u * 256u) {
+        for (uint i = wid_x * 256u + lid; i < pc.n; i += 256u * 256u) {
             dvec2 wi = vec_w[w_base + i];
             for (uint k = 0u; k < pc.basis_len; ++k) {
                 dvec2 d = h_tmp[h_base + k];

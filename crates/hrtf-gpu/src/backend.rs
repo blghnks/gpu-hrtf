@@ -19,6 +19,7 @@ pub struct BackendTimings {
     pub block_jacobi_gpu_ms: f64,
     pub far_matvec_gpu_ms: f64,
     pub spmv_gpu_ms: f64,
+    pub gmres_gpu_ms: f64,
     pub matvec_xfer_sync_ms: f64,
     pub matvec_calls: usize,
     pub eval_gpu_ms: f64,
@@ -87,6 +88,10 @@ pub trait ComputeBackend {
     ) -> Result<Vec<Complex64>, GpuError>;
 
     fn set_precision(&mut self, _precision: PrecisionMode) {}
+
+    fn set_use_mlfmm(&mut self, _use_mlfmm: bool) {}
+
+    fn prefetch_far_plan(&mut self, _k: f64) {}
 
     fn timings(&self) -> BackendTimings {
         BackendTimings::default()

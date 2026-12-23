@@ -278,6 +278,7 @@ where
         }
 
         backend.set_precision(options.precision);
+        backend.set_use_mlfmm(matches!(current_mode, ActiveMode::Mlfmm(_)));
         backend.assemble_frequency(&base_bcs, k)?;
         let used_mlfmm = match current_mode {
             ActiveMode::Mlfmm(leaf_l) => {
@@ -432,6 +433,22 @@ where
             } else {
                 None
             };
+        // Overlap building the next frequency's far-field plan on CPU while GPU solves this frequency.
+        if let Some(&next_freq) = problem.frequencies.get(f_idx + 1) {
+            let k_next = problem.medium.wavenumber(next_freq);
+            let next_is_mlfmm = match (options.method, &octree) {
+                (SolverMethod::Mlfmm, Some(tree)) => tree.active_leaf_level(k_next, MLFMM_MIN_KA).is_some(),
+                (SolverMethod::Auto, Some(tree))
+                    if auto_mlfmm_eligible && k_next * tree.root_size > MLFMM_AUTO_KD_THRESHOLD =>
+                {
+                    tree.active_leaf_level(k_next, MLFMM_MIN_KA).is_some()
+                }
+                _ => false,
+            };
+            if !next_is_mlfmm {
+                backend.prefetch_far_plan(k_next);
+            }
+        }
         let gmres = solve_gmres_multi_rhs_with_workspace(
             backend,
             &rhs_list,
