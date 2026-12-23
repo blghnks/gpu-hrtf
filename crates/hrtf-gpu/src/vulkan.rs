@@ -1618,11 +1618,12 @@ impl VulkanBackend {
             let uma_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
                 | vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let unified_memory = (0..mem_props.memory_type_count as usize).any(|i| {
-                let mt = mem_props.memory_types[i];
-                mt.property_flags.contains(uma_flags)
-                    && mem_props.memory_heaps[mt.heap_index as usize].size >= 1024 * 1024 * 1024
-            });
+            let unified_memory = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+                && (0..mem_props.memory_type_count as usize).any(|i| {
+                    let mt = mem_props.memory_types[i];
+                    mt.property_flags.contains(uma_flags)
+                        && mem_props.memory_heaps[mt.heap_index as usize].size >= 1024 * 1024 * 1024
+                });
 
             let info = DeviceInfo {
                 name,
