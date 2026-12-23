@@ -7,7 +7,9 @@
 // Writes initial y_out[gid] = acc (subsequent M2P+Direct pass accumulates into y_out).
 layout(local_size_x = 64) in;
 
-layout(constant_id = 0) const uint SPEC_NUM_RHS = 1u;
+#ifndef NUM_RHS
+#define NUM_RHS 1
+#endif
 
 struct ElemGeomF32 {
     vec4 centroid_w3;
@@ -66,6 +68,10 @@ layout(std430, binding = 6) readonly buffer TgtM2lListBuf {
     uvec2 tgt_m2l_list[];
 };
 
+layout(std430, binding = 7) readonly buffer WgOrderBuf {
+    uint wg_order[];
+};
+
 layout(push_constant) uniform Params {
     uint n;
     uint num_rhs;
@@ -78,14 +84,15 @@ layout(push_constant) uniform Params {
 shared vec4 s_node[56];
 shared vec4 s_Q0_re[56];
 shared vec4 s_Q0_im[56];
-shared vec4 s_Q1_re[56];
-shared vec4 s_Q1_im[56];
-
 shared vec3 s_tnode[14];
 shared vec2 s_m2l_red0[4][14][4];
-shared vec2 s_m2l_red1[4][14][4];
 shared vec2 s_poly0[10][4];
+#if NUM_RHS > 1
+shared vec4 s_Q1_re[56];
+shared vec4 s_Q1_im[56];
+shared vec2 s_m2l_red1[4][14][4];
 shared vec2 s_poly1[10][4];
+#endif
 
 const float PINV_C0    = -0.08190123;
 const float PINV_C1    =  0.12357022;
@@ -151,6 +158,7 @@ vec2 fit_monomial_0(uint mu, uint c) {
     }
 }
 
+#if NUM_RHS > 1
 vec2 fit_monomial_1(uint mu, uint c) {
     vec2 f0  = s_m2l_red1[0][0][c];
     vec2 f1  = s_m2l_red1[0][1][c];
@@ -201,9 +209,10 @@ vec2 fit_monomial_1(uint mu, uint c) {
         return PINV_CCR * ((f0 + f3 + f4 + f7) - (f1 + f2 + f5 + f6));
     }
 }
+#endif
 
 void main() {
-    uint wid = gl_WorkGroupID.x;
+    uint wid = wg_order[gl_WorkGroupID.x];
     uint lid = gl_LocalInvocationID.x;
     uint gid = (wid << 6u) + lid;
     bool valid = gid < pc.n;
@@ -266,11 +275,11 @@ void main() {
                     DipoleNodeF32 dn0 = q_dir[q_idx];
                     s_Q0_re[lid] = dn0.q_re;
                     s_Q0_im[lid] = dn0.q_im;
-                    if (SPEC_NUM_RHS > 1u) {
-                        DipoleNodeF32 dn1 = q_dir[pc.q_rhs_stride + q_idx];
-                        s_Q1_re[lid] = dn1.q_re;
-                        s_Q1_im[lid] = dn1.q_im;
-                    }
+#if NUM_RHS > 1
+                    DipoleNodeF32 dn1 = q_dir[pc.q_rhs_stride + q_idx];
+                    s_Q1_re[lid] = dn1.q_re;
+                    s_Q1_im[lid] = dn1.q_im;
+#endif
                 }
                 barrier();
 
@@ -296,15 +305,15 @@ void main() {
                         G0_re += gdc0.x * dc + e_cn.x * qr0 - e_cn.y * qi0;
                         G0_im += gdc0.y * dc + e_cn.x * qi0 + e_cn.y * qr0;
 
-                        if (SPEC_NUM_RHS > 1u) {
-                            vec3 qr1 = s_Q1_re[m].xyz;
-                            vec3 qi1 = s_Q1_im[m].xyz;
-                            vec2 e_dq1 = cmul(eikr_r2, vec2(dot(dc, qr1), dot(dc, qi1))) * inv_r;
-                            S1 += cmul(s_fac, e_dq1);
-                            vec2 gdc1 = cmul(g_fac, e_dq1);
-                            G1_re += gdc1.x * dc + e_cn.x * qr1 - e_cn.y * qi1;
-                            G1_im += gdc1.y * dc + e_cn.x * qi1 + e_cn.y * qr1;
-                        }
+#if NUM_RHS > 1
+                        vec3 qr1 = s_Q1_re[m].xyz;
+                        vec3 qi1 = s_Q1_im[m].xyz;
+                        vec2 e_dq1 = cmul(eikr_r2, vec2(dot(dc, qr1), dot(dc, qi1))) * inv_r;
+                        S1 += cmul(s_fac, e_dq1);
+                        vec2 gdc1 = cmul(g_fac, e_dq1);
+                        G1_re += gdc1.x * dc + e_cn.x * qr1 - e_cn.y * qi1;
+                        G1_im += gdc1.y * dc + e_cn.x * qi1 + e_cn.y * qr1;
+#endif
                     }
                 }
                 barrier();
@@ -315,12 +324,12 @@ void main() {
                 s_m2l_red0[sub_c][sub_m][1] = vec2(G0_re.x, G0_im.x);
                 s_m2l_red0[sub_c][sub_m][2] = vec2(G0_re.y, G0_im.y);
                 s_m2l_red0[sub_c][sub_m][3] = vec2(G0_re.z, G0_im.z);
-                if (SPEC_NUM_RHS > 1u) {
-                    s_m2l_red1[sub_c][sub_m][0] = S1;
-                    s_m2l_red1[sub_c][sub_m][1] = vec2(G1_re.x, G1_im.x);
-                    s_m2l_red1[sub_c][sub_m][2] = vec2(G1_re.y, G1_im.y);
-                    s_m2l_red1[sub_c][sub_m][3] = vec2(G1_re.z, G1_im.z);
-                }
+#if NUM_RHS > 1
+                s_m2l_red1[sub_c][sub_m][0] = S1;
+                s_m2l_red1[sub_c][sub_m][1] = vec2(G1_re.x, G1_im.x);
+                s_m2l_red1[sub_c][sub_m][2] = vec2(G1_re.y, G1_im.y);
+                s_m2l_red1[sub_c][sub_m][3] = vec2(G1_re.z, G1_im.z);
+#endif
             }
             barrier();
 
@@ -334,11 +343,11 @@ void main() {
                     vec2 sum0 = (s_m2l_red0[0][lid][c] + s_m2l_red0[1][lid][c])
                               + (s_m2l_red0[2][lid][c] + s_m2l_red0[3][lid][c]);
                     s_m2l_red0[0][lid][c] = cmul(sum0, demod);
-                    if (SPEC_NUM_RHS > 1u) {
-                        vec2 sum1 = (s_m2l_red1[0][lid][c] + s_m2l_red1[1][lid][c])
-                                  + (s_m2l_red1[2][lid][c] + s_m2l_red1[3][lid][c]);
-                        s_m2l_red1[0][lid][c] = cmul(sum1, demod);
-                    }
+#if NUM_RHS > 1
+                    vec2 sum1 = (s_m2l_red1[0][lid][c] + s_m2l_red1[1][lid][c])
+                              + (s_m2l_red1[2][lid][c] + s_m2l_red1[3][lid][c]);
+                    s_m2l_red1[0][lid][c] = cmul(sum1, demod);
+#endif
                 }
             }
             barrier();
@@ -347,9 +356,9 @@ void main() {
                 uint mu = lid >> 2u;
                 uint c = lid & 3u;
                 s_poly0[mu][c] = fit_monomial_0(mu, c);
-                if (SPEC_NUM_RHS > 1u) {
-                    s_poly1[mu][c] = fit_monomial_1(mu, c);
-                }
+#if NUM_RHS > 1
+                s_poly1[mu][c] = fit_monomial_1(mu, c);
+#endif
             }
             barrier();
 
@@ -371,19 +380,19 @@ void main() {
                         + vw_i * (s_poly0[9][0] + ni.x * s_poly0[9][1] + ni.y * s_poly0[9][2] + ni.z * s_poly0[9][3]);
                 acc0 += dvec2(cmul(f0, mod_i));
 
-                if (SPEC_NUM_RHS > 1u) {
-                    vec2 f1 = (s_poly1[0][0] + ni.x * s_poly1[0][1] + ni.y * s_poly1[0][2] + ni.z * s_poly1[0][3])
-                            + u_i  * (s_poly1[1][0] + ni.x * s_poly1[1][1] + ni.y * s_poly1[1][2] + ni.z * s_poly1[1][3])
-                            + v_i  * (s_poly1[2][0] + ni.x * s_poly1[2][1] + ni.y * s_poly1[2][2] + ni.z * s_poly1[2][3])
-                            + w_i  * (s_poly1[3][0] + ni.x * s_poly1[3][1] + ni.y * s_poly1[3][2] + ni.z * s_poly1[3][3])
-                            + uu_i * (s_poly1[4][0] + ni.x * s_poly1[4][1] + ni.y * s_poly1[4][2] + ni.z * s_poly1[4][3])
-                            + vv_i * (s_poly1[5][0] + ni.x * s_poly1[5][1] + ni.y * s_poly1[5][2] + ni.z * s_poly1[5][3])
-                            + ww_i * (s_poly1[6][0] + ni.x * s_poly1[6][1] + ni.y * s_poly1[6][2] + ni.z * s_poly1[6][3])
-                            + uv_i * (s_poly1[7][0] + ni.x * s_poly1[7][1] + ni.y * s_poly1[7][2] + ni.z * s_poly1[7][3])
-                            + uw_i * (s_poly1[8][0] + ni.x * s_poly1[8][1] + ni.y * s_poly1[8][2] + ni.z * s_poly1[8][3])
-                            + vw_i * (s_poly1[9][0] + ni.x * s_poly1[9][1] + ni.y * s_poly1[9][2] + ni.z * s_poly1[9][3]);
-                    acc1 += dvec2(cmul(f1, mod_i));
-                }
+#if NUM_RHS > 1
+                vec2 f1 = (s_poly1[0][0] + ni.x * s_poly1[0][1] + ni.y * s_poly1[0][2] + ni.z * s_poly1[0][3])
+                        + u_i  * (s_poly1[1][0] + ni.x * s_poly1[1][1] + ni.y * s_poly1[1][2] + ni.z * s_poly1[1][3])
+                        + v_i  * (s_poly1[2][0] + ni.x * s_poly1[2][1] + ni.y * s_poly1[2][2] + ni.z * s_poly1[2][3])
+                        + w_i  * (s_poly1[3][0] + ni.x * s_poly1[3][1] + ni.y * s_poly1[3][2] + ni.z * s_poly1[3][3])
+                        + uu_i * (s_poly1[4][0] + ni.x * s_poly1[4][1] + ni.y * s_poly1[4][2] + ni.z * s_poly1[4][3])
+                        + vv_i * (s_poly1[5][0] + ni.x * s_poly1[5][1] + ni.y * s_poly1[5][2] + ni.z * s_poly1[5][3])
+                        + ww_i * (s_poly1[6][0] + ni.x * s_poly1[6][1] + ni.y * s_poly1[6][2] + ni.z * s_poly1[6][3])
+                        + uv_i * (s_poly1[7][0] + ni.x * s_poly1[7][1] + ni.y * s_poly1[7][2] + ni.z * s_poly1[7][3])
+                        + uw_i * (s_poly1[8][0] + ni.x * s_poly1[8][1] + ni.y * s_poly1[8][2] + ni.z * s_poly1[8][3])
+                        + vw_i * (s_poly1[9][0] + ni.x * s_poly1[9][1] + ni.y * s_poly1[9][2] + ni.z * s_poly1[9][3]);
+                acc1 += dvec2(cmul(f1, mod_i));
+#endif
             }
             barrier();
         }
@@ -391,8 +400,8 @@ void main() {
 
     if (valid) {
         y_out[gid] = acc0;
-        if (SPEC_NUM_RHS > 1u) {
-            y_out[pc.n + gid] = acc1;
-        }
+#if NUM_RHS > 1
+        y_out[pc.n + gid] = acc1;
+#endif
     }
 }

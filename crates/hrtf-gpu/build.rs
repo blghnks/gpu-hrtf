@@ -17,16 +17,27 @@ fn main() {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
-        compile_shader(&path, &out_dir);
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        if matches!(
+            stem,
+            "far_m2l_l2p_f32" | "bem_matvec_far_f32" | "block_gs_sweep_f32"
+        ) {
+            compile_shader_with_defs(&path, &out_dir, &format!("{stem}_rhs1"), &["-DNUM_RHS=1"]);
+            compile_shader_with_defs(&path, &out_dir, &format!("{stem}_rhs2"), &["-DNUM_RHS=2"]);
+        } else {
+            compile_shader_with_defs(&path, &out_dir, stem, &[]);
+        }
     }
 }
 
-fn compile_shader(src: &Path, out_dir: &Path) {
-    let stem = src.file_stem().unwrap().to_str().unwrap();
-    let dst = out_dir.join(format!("{stem}.spv"));
-    let output = Command::new("glslc")
-        .arg("--target-env=vulkan1.3")
-        .arg("-O")
+fn compile_shader_with_defs(src: &Path, out_dir: &Path, out_stem: &str, extra_args: &[&str]) {
+    let dst = out_dir.join(format!("{out_stem}.spv"));
+    let mut cmd = Command::new("glslc");
+    cmd.arg("--target-env=vulkan1.3").arg("-O");
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let output = cmd
         .arg(src)
         .arg("-o")
         .arg(&dst)
@@ -35,7 +46,7 @@ fn compile_shader(src: &Path, out_dir: &Path) {
 
     if !output.status.success() {
         panic!(
-            "glslc failed for {}:\n{}",
+            "glslc failed for {} ({out_stem}):\n{}",
             src.display(),
             String::from_utf8_lossy(&output.stderr)
         );

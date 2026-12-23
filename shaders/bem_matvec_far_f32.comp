@@ -7,7 +7,9 @@
 // When pc.accum_y != 0, accumulates into y_out produced by Pass 2a (far_m2l_l2p_f32).
 layout(local_size_x = 64) in;
 
-layout(constant_id = 0) const uint SPEC_NUM_RHS = 1u;
+#ifndef NUM_RHS
+#define NUM_RHS 1
+#endif
 layout(constant_id = 1) const uint SPEC_ALL_RIGID = 1u;
 
 struct ElemGeomF32 {
@@ -75,6 +77,10 @@ layout(std430, binding = 9) readonly buffer TgtDirListBuf {
     uvec4 tgt_dir_list[]; // x = cluster_idx, y = elem_start, z = count, w = overlaps (0/1)
 };
 
+layout(std430, binding = 10) readonly buffer WgOrderBuf {
+    uint wg_order[];
+};
+
 layout(push_constant) uniform Params {
     uint n;
     uint num_rhs;
@@ -91,13 +97,15 @@ shared vec3 s_d0[64];
 shared vec3 s_d1[64];
 shared vec4 s_bc[64];
 shared vec2 s_x0[64];
-shared vec2 s_x1[64];
 
 shared vec4 s_node[56];
 shared vec4 s_Q0_re[56];
 shared vec4 s_Q0_im[56];
+#if NUM_RHS > 1
+shared vec2 s_x1[64];
 shared vec4 s_Q1_re[56];
 shared vec4 s_Q1_im[56];
+#endif
 
 const float THRESH_K2_W3_1PT = 0.0011936620731892151;
 const float THRESH_K2_W3_FF  = 0.13;
@@ -197,9 +205,9 @@ void eval_direct_range(
             s_bc[lid] = bcs[j_idx].adm_kind;
         }
         s_x0[lid] = vec2(x_in[j_idx]) * cw.w;
-        if (SPEC_NUM_RHS > 1u) {
-            s_x1[lid] = vec2(x_in[pc.n + j_idx]) * cw.w;
-        }
+#if NUM_RHS > 1
+        s_x1[lid] = vec2(x_in[pc.n + j_idx]) * cw.w;
+#endif
     }
     barrier();
 
@@ -228,14 +236,14 @@ void eval_direct_range(
                 float inv_r;
                 vec2 m_ij = eval_point_rigid_unit(dc, dot(dc, dc), ni, dot(dc, nj), dot(ni, nj), k, beta_im, inv_r);
                 t0 += cmul(m_ij, s_x0[j]);
-                if (SPEC_NUM_RHS > 1u) {
-                    t1 += cmul(m_ij, s_x1[j]);
-                }
+#if NUM_RHS > 1
+                t1 += cmul(m_ij, s_x1[j]);
+#endif
             }
             acc0 += dvec2(t0) * 3.0;
-            if (SPEC_NUM_RHS > 1u) {
-                acc1 += dvec2(t1) * 3.0;
-            }
+#if NUM_RHS > 1
+            acc1 += dvec2(t1) * 3.0;
+#endif
         }
     } else if (do_ff) {
         if (valid) {
@@ -247,14 +255,14 @@ void eval_direct_range(
                 vec2 ff = phase_factor_3pt(dc, k * inv_r, s_d0[j], s_d1[j]);
                 vec2 m_ij = cmul(mc, ff);
                 t0 += cmul(m_ij, s_x0[j]);
-                if (SPEC_NUM_RHS > 1u) {
-                    t1 += cmul(m_ij, s_x1[j]);
-                }
+#if NUM_RHS > 1
+                t1 += cmul(m_ij, s_x1[j]);
+#endif
             }
             acc0 += dvec2(t0) * 3.0;
-            if (SPEC_NUM_RHS > 1u) {
-                acc1 += dvec2(t1) * 3.0;
-            }
+#if NUM_RHS > 1
+            acc1 += dvec2(t1) * 3.0;
+#endif
         }
     } else {
         uint b_start = (gid / pc.block_size) * pc.block_size;
@@ -347,23 +355,23 @@ void eval_direct_range(
 
             if (ok) {
                 t0 += cmul(m_ij, s_x0[j]);
-                if (SPEC_NUM_RHS > 1u) {
-                    t1 += cmul(m_ij, s_x1[j]);
-                }
+#if NUM_RHS > 1
+                t1 += cmul(m_ij, s_x1[j]);
+#endif
             }
         }
         if (valid) {
             acc0 += dvec2(t0);
-            if (SPEC_NUM_RHS > 1u) {
-                acc1 += dvec2(t1);
-            }
+#if NUM_RHS > 1
+            acc1 += dvec2(t1);
+#endif
         }
     }
     barrier();
 }
 
 void main() {
-    uint wid = gl_WorkGroupID.x;
+    uint wid = (SPEC_ALL_RIGID != 0u) ? wg_order[gl_WorkGroupID.x] : gl_WorkGroupID.x;
     uint lid = gl_LocalInvocationID.x;
     uint base_gid = wid << 6u;
     uint gid = base_gid + lid;
@@ -399,11 +407,11 @@ void main() {
                 DipoleNodeF32 dn0 = q_dir[q_idx];
                 s_Q0_re[lid] = dn0.q_re;
                 s_Q0_im[lid] = dn0.q_im;
-                if (SPEC_NUM_RHS > 1u) {
-                    DipoleNodeF32 dn1 = q_dir[pc.q_rhs_stride + q_idx];
-                    s_Q1_re[lid] = dn1.q_re;
-                    s_Q1_im[lid] = dn1.q_im;
-                }
+#if NUM_RHS > 1
+                DipoleNodeF32 dn1 = q_dir[pc.q_rhs_stride + q_idx];
+                s_Q1_re[lid] = dn1.q_re;
+                s_Q1_im[lid] = dn1.q_im;
+#endif
             }
             barrier();
 
@@ -430,18 +438,18 @@ void main() {
                     vec2 nq0 = vec2(dot(ni, qr0), dot(ni, qi0));
                     t0 += cmul(eikr_r2, cmul(cd, dq0) + cmul(cn, nq0));
 
-                    if (SPEC_NUM_RHS > 1u) {
-                        vec3 qr1 = s_Q1_re[m].xyz;
-                        vec3 qi1 = s_Q1_im[m].xyz;
-                        vec2 dq1 = vec2(dot(dc, qr1), dot(dc, qi1));
-                        vec2 nq1 = vec2(dot(ni, qr1), dot(ni, qi1));
-                        t1 += cmul(eikr_r2, cmul(cd, dq1) + cmul(cn, nq1));
-                    }
+#if NUM_RHS > 1
+                    vec3 qr1 = s_Q1_re[m].xyz;
+                    vec3 qi1 = s_Q1_im[m].xyz;
+                    vec2 dq1 = vec2(dot(dc, qr1), dot(dc, qi1));
+                    vec2 nq1 = vec2(dot(ni, qr1), dot(ni, qi1));
+                    t1 += cmul(eikr_r2, cmul(cd, dq1) + cmul(cn, nq1));
+#endif
                 }
                 acc0 += dvec2(t0);
-                if (SPEC_NUM_RHS > 1u) {
-                    acc1 += dvec2(t1);
-                }
+#if NUM_RHS > 1
+                acc1 += dvec2(t1);
+#endif
             }
             barrier();
         }
@@ -477,14 +485,14 @@ void main() {
     if (valid) {
         if (pc.accum_y != 0u) {
             y_out[gid] += acc0;
-            if (SPEC_NUM_RHS > 1u) {
-                y_out[pc.n + gid] += acc1;
-            }
+#if NUM_RHS > 1
+            y_out[pc.n + gid] += acc1;
+#endif
         } else {
             y_out[gid] = acc0;
-            if (SPEC_NUM_RHS > 1u) {
-                y_out[pc.n + gid] = acc1;
-            }
+#if NUM_RHS > 1
+            y_out[pc.n + gid] = acc1;
+#endif
         }
     }
 }

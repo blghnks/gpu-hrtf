@@ -12,9 +12,15 @@ use std::ffi::CStr;
 use std::ptr;
 use std::time::Instant;
 
-const SPV_BEM_FAR_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bem_matvec_far_f32.spv"));
+const SPV_BEM_FAR_F32_RHS1: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bem_matvec_far_f32_rhs1.spv"));
+const SPV_BEM_FAR_F32_RHS2: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bem_matvec_far_f32_rhs2.spv"));
 const SPV_FAR_P2M_DIR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/far_p2m_dir.spv"));
-const SPV_FAR_M2L_L2P: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/far_m2l_l2p_f32.spv"));
+const SPV_FAR_M2L_L2P_RHS1: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/far_m2l_l2p_f32_rhs1.spv"));
+const SPV_FAR_M2L_L2P_RHS2: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/far_m2l_l2p_f32_rhs2.spv"));
 const SPV_BEM_FAR_F64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bem_matvec_far_f64.spv"));
 const SPV_SPMV_CSR_F64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spmv_csr_f64.spv"));
 const SPV_NEAR_ASSEMBLE_F64: &[u8] =
@@ -25,7 +31,10 @@ const SPV_NEAR_SPECIAL_F64: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/near_field_special_f64.spv"));
 const SPV_BLOCK_JACOBI_F64: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/block_jacobi_solve_f64.spv"));
-const SPV_BLOCK_GS_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/block_gs_sweep_f32.spv"));
+const SPV_BLOCK_GS_F32_RHS1: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/block_gs_sweep_f32_rhs1.spv"));
+const SPV_BLOCK_GS_F32_RHS2: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/block_gs_sweep_f32_rhs2.spv"));
 const SPV_BLOCK_INVERT_F64: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/block_jacobi_invert_f64.spv"));
 const SPV_NEAR_RESIDUAL_F64: &[u8] =
@@ -477,6 +486,7 @@ struct FarPlanHost {
     tgt_m2l_bin_ptr: Vec<u32>,
     tgt_m2l_bins: Vec<TgtM2lBinF32>,
     tgt_m2l_list: Vec<[u32; 2]>,
+    wg_order: Vec<u32>,
 }
 
 fn build_far_plan_host(
@@ -812,6 +822,22 @@ fn build_far_plan_host(
         entry[1] = old_to_new[entry[1] as usize];
     }
 
+    // Longest-Processing-Time (LPT) workgroup scheduling: launch heaviest pinna clusters first
+    // so wide GPUs (A100/G4) don't stall on straggler workgroups at the tail of the far-field pass.
+    let mut wg_order: Vec<u32> = (0..num_t64 as u32).collect();
+    let wg_costs: Vec<u32> = (0..num_t64)
+        .map(|w| {
+            let dir_tiles = tgt_dir_ptr[w + 1] - tgt_dir_ptr[w];
+            let comp_cnt = tgt_comp_ptr[w + 1] - tgt_comp_ptr[w];
+            let mut m2l_cnt = 0u32;
+            for b in tgt_m2l_bin_ptr[w]..tgt_m2l_bin_ptr[w + 1] {
+                m2l_cnt += tgt_m2l_bins[b as usize].list_count;
+            }
+            dir_tiles * 6 + comp_cnt * 2 + m2l_cnt
+        })
+        .collect();
+    wg_order.sort_unstable_by_key(|&w| std::cmp::Reverse(wg_costs[w as usize]));
+
     FarPlanHost {
         p2m_jobs,
         tgt_comp_ptr,
@@ -821,6 +847,7 @@ fn build_far_plan_host(
         tgt_m2l_bin_ptr,
         tgt_m2l_bins,
         tgt_m2l_list,
+        wg_order,
     }
 }
 
@@ -1140,15 +1167,17 @@ struct ComputePipe {
 impl ComputePipe {
     unsafe fn create(
         device: &ash::Device,
+        cache: vk::PipelineCache,
         spv_bytes: &[u8],
         num_bindings: u32,
         push_size: u32,
     ) -> Result<Self, GpuError> {
-        Self::create_with_spec(device, spv_bytes, num_bindings, push_size, &[])
+        Self::create_with_spec(device, cache, spv_bytes, num_bindings, push_size, &[])
     }
 
     unsafe fn create_with_spec(
         device: &ash::Device,
+        cache: vk::PipelineCache,
         spv_bytes: &[u8],
         num_bindings: u32,
         push_size: u32,
@@ -1213,7 +1242,7 @@ impl ComputePipe {
             .layout(layout);
 
         let pipelines = device
-            .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+            .create_compute_pipelines(cache, &[pipe_info], None)
             .map_err(|(_, e)| GpuError::Vulkan(e))?;
         device.destroy_shader_module(module, None);
 
@@ -1253,6 +1282,7 @@ struct MeshGpuResources {
     tgt_m2l_bin_ptr_buf: GpuBuffer,
     tgt_m2l_bins_buf: GpuBuffer,
     tgt_m2l_list_buf: GpuBuffer,
+    wg_order_buf: GpuBuffer,
     p2m_num_jobs: u32,
     m2l_has_bins: bool,
     p2m_jobs_cap: usize,
@@ -1322,6 +1352,7 @@ impl MeshGpuResources {
             + self.tgt_m2l_bin_ptr_buf.size
             + self.tgt_m2l_bins_buf.size
             + self.tgt_m2l_list_buf.size
+            + self.wg_order_buf.size
             + self.geom_f64.size
             + self.bc_f32.size
             + self.bc_f64.size
@@ -1357,6 +1388,7 @@ impl MeshGpuResources {
         self.tgt_m2l_bin_ptr_buf.destroy(device);
         self.tgt_m2l_bins_buf.destroy(device);
         self.tgt_m2l_list_buf.destroy(device);
+        self.wg_order_buf.destroy(device);
         self.geom_f64.destroy(device);
         self.bc_f32.destroy(device);
         self.bc_f64.destroy(device);
@@ -1677,144 +1709,214 @@ impl VulkanBackend {
                 subgroup_size: sub_props.subgroup_size,
             };
 
+            let (pipe_cache, pipe_cache_path) = load_disk_pipeline_cache(&device, &props);
+
             let far_f32_push = size_of::<FarF32Push>() as u32;
             let pipe_far_f32 = [
                 ComputePipe::create_with_spec(
                     &device,
-                    SPV_BEM_FAR_F32,
-                    10,
+                    pipe_cache,
+                    SPV_BEM_FAR_F32_RHS1,
+                    11,
                     far_f32_push,
-                    &[(0, 1), (1, 0)],
+                    &[(1, 0)],
                 )?,
                 ComputePipe::create_with_spec(
                     &device,
-                    SPV_BEM_FAR_F32,
-                    10,
+                    pipe_cache,
+                    SPV_BEM_FAR_F32_RHS1,
+                    11,
                     far_f32_push,
-                    &[(0, 1), (1, 1)],
+                    &[(1, 1)],
                 )?,
                 ComputePipe::create_with_spec(
                     &device,
-                    SPV_BEM_FAR_F32,
-                    10,
+                    pipe_cache,
+                    SPV_BEM_FAR_F32_RHS2,
+                    11,
                     far_f32_push,
-                    &[(0, 2), (1, 0)],
+                    &[(1, 0)],
                 )?,
                 ComputePipe::create_with_spec(
                     &device,
-                    SPV_BEM_FAR_F32,
-                    10,
+                    pipe_cache,
+                    SPV_BEM_FAR_F32_RHS2,
+                    11,
                     far_f32_push,
-                    &[(0, 2), (1, 1)],
+                    &[(1, 1)],
                 )?,
             ];
             let p2m_push = size_of::<FarP2mPush>() as u32;
             let pipe_far_p2m = [
-                ComputePipe::create_with_spec(&device, SPV_FAR_P2M_DIR, 5, p2m_push, &[(0, 1)])?,
-                ComputePipe::create_with_spec(&device, SPV_FAR_P2M_DIR, 5, p2m_push, &[(0, 2)])?,
+                ComputePipe::create_with_spec(
+                    &device,
+                    pipe_cache,
+                    SPV_FAR_P2M_DIR,
+                    5,
+                    p2m_push,
+                    &[(0, 1)],
+                )?,
+                ComputePipe::create_with_spec(
+                    &device,
+                    pipe_cache,
+                    SPV_FAR_P2M_DIR,
+                    5,
+                    p2m_push,
+                    &[(0, 2)],
+                )?,
             ];
             let m2l_push = size_of::<FarM2lPush>() as u32;
             let pipe_far_m2l = [
-                ComputePipe::create_with_spec(&device, SPV_FAR_M2L_L2P, 7, m2l_push, &[(0, 1)])?,
-                ComputePipe::create_with_spec(&device, SPV_FAR_M2L_L2P, 7, m2l_push, &[(0, 2)])?,
+                ComputePipe::create(&device, pipe_cache, SPV_FAR_M2L_L2P_RHS1, 8, m2l_push)?,
+                ComputePipe::create(&device, pipe_cache, SPV_FAR_M2L_L2P_RHS2, 8, m2l_push)?,
             ];
-            let pipe_far_f64 =
-                ComputePipe::create(&device, SPV_BEM_FAR_F64, 4, size_of::<FarF64Push>() as u32)?;
-            let pipe_spmv =
-                ComputePipe::create(&device, SPV_SPMV_CSR_F64, 5, size_of::<SpmvPush>() as u32)?;
+            let pipe_far_f64 = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_BEM_FAR_F64,
+                4,
+                size_of::<FarF64Push>() as u32,
+            )?;
+            let pipe_spmv = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_SPMV_CSR_F64,
+                5,
+                size_of::<SpmvPush>() as u32,
+            )?;
             let pipe_near = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_NEAR_ASSEMBLE_F64,
                 7,
                 size_of::<NearRegularPush>() as u32,
             )?;
             let pipe_near_f32 = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_NEAR_ASSEMBLE_F32,
                 7,
                 size_of::<NearRegularPush>() as u32,
             )?;
             let pipe_near_special = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_NEAR_SPECIAL_F64,
                 7,
                 size_of::<NearPush>() as u32,
             )?;
             let pipe_block = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_BLOCK_JACOBI_F64,
                 4,
                 size_of::<BlockPush>() as u32,
             )?;
             let gs_push = size_of::<GsSweepPush>() as u32;
             let pipe_block_gs = [
-                ComputePipe::create_with_spec(&device, SPV_BLOCK_GS_F32, 9, gs_push, &[(0, 1)])?,
-                ComputePipe::create_with_spec(&device, SPV_BLOCK_GS_F32, 9, gs_push, &[(0, 2)])?,
+                ComputePipe::create(&device, pipe_cache, SPV_BLOCK_GS_F32_RHS1, 9, gs_push)?,
+                ComputePipe::create(&device, pipe_cache, SPV_BLOCK_GS_F32_RHS2, 9, gs_push)?,
             ];
             let pipe_block_invert = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_BLOCK_INVERT_F64,
                 5,
                 size_of::<BlockInvertPush>() as u32,
             )?;
             let pipe_near_res = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_NEAR_RESIDUAL_F64,
                 6,
                 size_of::<SpmvPush>() as u32,
             )?;
-            let pipe_eval =
-                ComputePipe::create(&device, SPV_EVAL_GRID_F64, 5, size_of::<EvalPush>() as u32)?;
-            let pipe_eval_f32 =
-                ComputePipe::create(&device, SPV_EVAL_GRID_F32, 5, size_of::<EvalPush>() as u32)?;
+            let pipe_eval = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_EVAL_GRID_F64,
+                5,
+                size_of::<EvalPush>() as u32,
+            )?;
+            let pipe_eval_f32 = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_EVAL_GRID_F32,
+                5,
+                size_of::<EvalPush>() as u32,
+            )?;
             let pipe_gmres_dot = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_GMRES_CGS_DOT,
                 4,
                 size_of::<GmresDotPush>() as u32,
             )?;
             let pipe_gmres_reduce = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_GMRES_CGS_REDUCE,
                 3,
                 size_of::<GmresReducePush>() as u32,
             )?;
             let pipe_gmres_vec = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_GMRES_VEC_OPS,
                 6,
                 size_of::<GmresVecPush>() as u32,
             )?;
-            let pipe_p2m =
-                ComputePipe::create(&device, SPV_MLFMM_P2M, 7, size_of::<P2mPush>() as u32)?;
+            let pipe_p2m = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_MLFMM_P2M,
+                7,
+                size_of::<P2mPush>() as u32,
+            )?;
             let pipe_m2m_phi = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_MLFMM_M2M_PHI,
                 4,
                 size_of::<M2mPhiPush>() as u32,
             )?;
             let pipe_m2m_theta = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_MLFMM_M2M_THETA,
                 8,
                 size_of::<M2mThetaPush>() as u32,
             )?;
-            let pipe_m2l =
-                ComputePipe::create(&device, SPV_MLFMM_M2L, 6, size_of::<M2lPush>() as u32)?;
+            let pipe_m2l = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_MLFMM_M2L,
+                6,
+                size_of::<M2lPush>() as u32,
+            )?;
             let pipe_l2l_theta = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_MLFMM_L2L_THETA,
                 8,
                 size_of::<L2lThetaPush>() as u32,
             )?;
             let pipe_l2l_phi = ComputePipe::create(
                 &device,
+                pipe_cache,
                 SPV_MLFMM_L2L_PHI,
                 4,
                 size_of::<L2lPhiPush>() as u32,
             )?;
-            let pipe_l2p =
-                ComputePipe::create(&device, SPV_MLFMM_L2P, 6, size_of::<L2pPush>() as u32)?;
+            let pipe_l2p = ComputePipe::create(
+                &device,
+                pipe_cache,
+                SPV_MLFMM_L2P,
+                6,
+                size_of::<L2pPush>() as u32,
+            )?;
+
+            save_and_destroy_pipeline_cache(&device, pipe_cache, pipe_cache_path.as_deref());
 
             Ok(Self {
                 _entry: entry,
@@ -2325,7 +2427,7 @@ impl VulkanBackend {
                         0,
                         bytemuck::bytes_of(&gs_push),
                     );
-                    dev.cmd_dispatch(cmd, block_groups, 1, 1);
+                    dev.cmd_dispatch(cmd, block_groups.div_ceil(color_stride), 1, 1);
                     use_ab = !use_ab;
                 }
             }
@@ -2828,6 +2930,11 @@ impl ComputeBackend for VulkanBackend {
             let tgt_m2l_bin_ptr_buf = self.alloc_storage((num_t64 + 1) * size_of::<u32>())?;
             let tgt_m2l_bins_buf = self.alloc_storage(m2l_bins_cap * size_of::<TgtM2lBinF32>())?;
             let tgt_m2l_list_buf = self.alloc_storage(m2l_list_cap * size_of::<[u32; 2]>())?;
+            let wg_order_buf = self.alloc_storage(num_t64.max(1) * size_of::<u32>())?;
+            let identity_wg: Vec<u32> = (0..num_t64 as u32).collect();
+            if !identity_wg.is_empty() {
+                self.upload_bytes(&wg_order_buf, bytemuck::cast_slice(&identity_wg))?;
+            }
             let geom_f64 = self.alloc_storage(n * size_of::<ElemGeomF64>())?;
             let bc_f32 = self.alloc_storage(n * size_of::<ElemBcF32>())?;
             let bc_f64 = self.alloc_storage(n * size_of::<ElemBcF64>())?;
@@ -2943,7 +3050,7 @@ impl ComputeBackend for VulkanBackend {
 
             let pool_sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(224)];
+                .descriptor_count(240)];
             let pool_info = vk::DescriptorPoolCreateInfo::default()
                 .max_sets(28)
                 .pool_sizes(&pool_sizes);
@@ -3018,6 +3125,7 @@ impl ComputeBackend for VulkanBackend {
                     &tgt_comp_list_buf,
                     &tgt_dir_ptr_buf,
                     &tgt_dir_list_buf,
+                    &wg_order_buf,
                 ],
             );
             self.write_descriptor_set(
@@ -3033,6 +3141,7 @@ impl ComputeBackend for VulkanBackend {
                     &tgt_comp_list_buf,
                     &tgt_dir_ptr_buf,
                     &tgt_dir_list_buf,
+                    &wg_order_buf,
                 ],
             );
             self.write_descriptor_set(
@@ -3045,6 +3154,7 @@ impl ComputeBackend for VulkanBackend {
                     &tgt_m2l_bin_ptr_buf,
                     &tgt_m2l_bins_buf,
                     &tgt_m2l_list_buf,
+                    &wg_order_buf,
                 ],
             );
             self.write_descriptor_set(
@@ -3183,6 +3293,7 @@ impl ComputeBackend for VulkanBackend {
                 tgt_m2l_bin_ptr_buf,
                 tgt_m2l_bins_buf,
                 tgt_m2l_list_buf,
+                wg_order_buf,
                 p2m_num_jobs: 0,
                 m2l_has_bins: false,
                 p2m_jobs_cap,
@@ -3367,6 +3478,7 @@ impl ComputeBackend for VulkanBackend {
                             &res.tgt_comp_list_buf,
                             &res.tgt_dir_ptr_buf,
                             &res.tgt_dir_list_buf,
+                            &res.wg_order_buf,
                         ],
                     );
                     self.write_descriptor_set(
@@ -3382,6 +3494,7 @@ impl ComputeBackend for VulkanBackend {
                             &res.tgt_comp_list_buf,
                             &res.tgt_dir_ptr_buf,
                             &res.tgt_dir_list_buf,
+                            &res.wg_order_buf,
                         ],
                     );
                     self.write_descriptor_set(
@@ -3394,6 +3507,7 @@ impl ComputeBackend for VulkanBackend {
                             &res.tgt_m2l_bin_ptr_buf,
                             &res.tgt_m2l_bins_buf,
                             &res.tgt_m2l_list_buf,
+                            &res.wg_order_buf,
                         ],
                     );
                     self.write_descriptor_set(
@@ -3419,45 +3533,6 @@ impl ComputeBackend for VulkanBackend {
                 }
                 res.p2m_num_jobs = plan.p2m_jobs.len() as u32;
                 res.m2l_has_bins = !plan.tgt_m2l_bins.is_empty();
-                if !plan.p2m_jobs.is_empty() {
-                    self.upload_bytes(&res.p2m_jobs_buf, bytemuck::cast_slice(&plan.p2m_jobs))?;
-                }
-                self.upload_bytes(
-                    &res.tgt_comp_ptr_buf,
-                    bytemuck::cast_slice(&plan.tgt_comp_ptr),
-                )?;
-                if !plan.tgt_comp_list.is_empty() {
-                    self.upload_bytes(
-                        &res.tgt_comp_list_buf,
-                        bytemuck::cast_slice(&plan.tgt_comp_list),
-                    )?;
-                }
-                self.upload_bytes(
-                    &res.tgt_dir_ptr_buf,
-                    bytemuck::cast_slice(&plan.tgt_dir_ptr),
-                )?;
-                if !plan.tgt_dir_list.is_empty() {
-                    self.upload_bytes(
-                        &res.tgt_dir_list_buf,
-                        bytemuck::cast_slice(&plan.tgt_dir_list),
-                    )?;
-                }
-                self.upload_bytes(
-                    &res.tgt_m2l_bin_ptr_buf,
-                    bytemuck::cast_slice(&plan.tgt_m2l_bin_ptr),
-                )?;
-                if !plan.tgt_m2l_bins.is_empty() {
-                    self.upload_bytes(
-                        &res.tgt_m2l_bins_buf,
-                        bytemuck::cast_slice(&plan.tgt_m2l_bins),
-                    )?;
-                }
-                if !plan.tgt_m2l_list.is_empty() {
-                    self.upload_bytes(
-                        &res.tgt_m2l_list_buf,
-                        bytemuck::cast_slice(&plan.tgt_m2l_list),
-                    )?;
-                }
             }
         } else {
             res.p2m_num_jobs = 0;
@@ -3471,9 +3546,13 @@ impl ComputeBackend for VulkanBackend {
         let res = self.mesh_res.as_ref().unwrap();
 
         unsafe {
+            // Collect all per-frequency uploads and either memcpy directly (UMA) or batch them
+            // into ONE staging copy + TRANSFER->COMPUTE barrier inside the near-field submit!
+            let mut bc_f32_host: Vec<ElemBcF32> = Vec::new();
+            let mut bc_f64_host: Vec<ElemBcF64> = Vec::new();
             if !skip_bc_upload {
-                let mut bc_f32_host = Vec::with_capacity(res.n);
-                let mut bc_f64_host = Vec::with_capacity(res.n);
+                bc_f32_host.reserve(res.n);
+                bc_f64_host.reserve(res.n);
                 for &bc in bcs {
                     let (adm_re, adm_im, kind) = match bc {
                         BoundaryCondition::Velocity(_) => (0.0, 0.0, 0.0),
@@ -3493,8 +3572,50 @@ impl ComputeBackend for VulkanBackend {
                         adm_kind: [adm_re, adm_im, kind, 0.0],
                     });
                 }
-                self.upload_bytes(&res.bc_f32, bytemuck::cast_slice(&bc_f32_host))?;
-                self.upload_bytes(&res.bc_f64, bytemuck::cast_slice(&bc_f64_host))?;
+            }
+
+            let mut pending: Vec<(&GpuBuffer, &[u8])> = Vec::with_capacity(11);
+            if let Some(plan) = &far_plan {
+                if !plan.p2m_jobs.is_empty() {
+                    pending.push((&res.p2m_jobs_buf, bytemuck::cast_slice(&plan.p2m_jobs)));
+                }
+                pending.push((&res.tgt_comp_ptr_buf, bytemuck::cast_slice(&plan.tgt_comp_ptr)));
+                if !plan.tgt_comp_list.is_empty() {
+                    pending.push((&res.tgt_comp_list_buf, bytemuck::cast_slice(&plan.tgt_comp_list)));
+                }
+                pending.push((&res.tgt_dir_ptr_buf, bytemuck::cast_slice(&plan.tgt_dir_ptr)));
+                if !plan.tgt_dir_list.is_empty() {
+                    pending.push((&res.tgt_dir_list_buf, bytemuck::cast_slice(&plan.tgt_dir_list)));
+                }
+                pending.push((&res.tgt_m2l_bin_ptr_buf, bytemuck::cast_slice(&plan.tgt_m2l_bin_ptr)));
+                if !plan.tgt_m2l_bins.is_empty() {
+                    pending.push((&res.tgt_m2l_bins_buf, bytemuck::cast_slice(&plan.tgt_m2l_bins)));
+                }
+                if !plan.tgt_m2l_list.is_empty() {
+                    pending.push((&res.tgt_m2l_list_buf, bytemuck::cast_slice(&plan.tgt_m2l_list)));
+                }
+                if !plan.wg_order.is_empty() {
+                    pending.push((&res.wg_order_buf, bytemuck::cast_slice(&plan.wg_order)));
+                }
+            }
+            if !skip_bc_upload {
+                pending.push((&res.bc_f32, bytemuck::cast_slice(&bc_f32_host)));
+                pending.push((&res.bc_f64, bytemuck::cast_slice(&bc_f64_host)));
+            }
+
+            let mut staged_copies: Vec<(vk::Buffer, vk::DeviceSize, vk::DeviceSize)> = Vec::new();
+            let mut staged_total = 0usize;
+            for &(dst, data) in &pending {
+                if data.is_empty() {
+                    continue;
+                }
+                if dst.is_mapped() {
+                    ptr::copy_nonoverlapping(data.as_ptr(), dst.mapped, data.len());
+                } else {
+                    staged_total = (staged_total + 15) & !15;
+                    staged_copies.push((dst.buffer, staged_total as vk::DeviceSize, data.len() as vk::DeviceSize));
+                    staged_total += data.len();
+                }
             }
 
             let reg_push = NearRegularPush {
@@ -3529,7 +3650,25 @@ impl ComputeBackend for VulkanBackend {
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
 
-            self.submit_one_shot(|dev, cmd| {
+            let record_near_assemble = |dev: &ash::Device, cmd: vk::CommandBuffer, stg_buf: Option<vk::Buffer>| {
+                if let Some(sb) = stg_buf {
+                    for &(dst_buf, src_off, sz) in &staged_copies {
+                        let region = vk::BufferCopy::default().src_offset(src_off).size(sz);
+                        dev.cmd_copy_buffer(cmd, sb, dst_buf, &[region]);
+                    }
+                    let xfer_barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[xfer_barrier],
+                        &[],
+                        &[],
+                    );
+                }
                 if qp != vk::QueryPool::null() {
                     dev.cmd_reset_query_pool(cmd, qp, 0, if gpu_invert { 3 } else { 2 });
                     dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
@@ -3614,7 +3753,26 @@ impl ComputeBackend for VulkanBackend {
                         dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2);
                     }
                 }
-            })?;
+            };
+
+            if staged_copies.is_empty() {
+                self.submit_one_shot(|dev, cmd| record_near_assemble(dev, cmd, None))?;
+            } else {
+                self.with_staging(staged_total, |staging| {
+                    let mut off = 0usize;
+                    for &(dst, data) in &pending {
+                        if data.is_empty() || dst.is_mapped() {
+                            continue;
+                        }
+                        off = (off + 15) & !15;
+                        ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped.add(off), data.len());
+                        off += data.len();
+                    }
+                    self.submit_one_shot(|dev, cmd| {
+                        record_near_assemble(dev, cmd, Some(staging.buffer));
+                    })
+                })?;
+            }
             let ts = self.read_timestamps(if gpu_invert { 3 } else { 2 });
             self.timings.near_assemble_gpu_ms += self.ts_ms(ts[0], ts[1]);
 
@@ -5218,6 +5376,69 @@ impl Drop for VulkanBackend {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+fn pipeline_cache_file_path(props: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let uuid_hex: String = props
+        .pipeline_cache_uuid
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(base.join("gpu-hrtf").join(format!(
+        "vk_pipe_cache_{:04x}_{:04x}_{}.bin",
+        props.vendor_id, props.device_id, uuid_hex
+    )))
+}
+
+unsafe fn load_disk_pipeline_cache(
+    device: &ash::Device,
+    props: &vk::PhysicalDeviceProperties,
+) -> (vk::PipelineCache, Option<std::path::PathBuf>) {
+    let path = pipeline_cache_file_path(props);
+    let initial_data = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .unwrap_or_default();
+    let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial_data);
+    match device.create_pipeline_cache(&info, None) {
+        Ok(cache) => (cache, path),
+        Err(_) => {
+            // Corrupt/incompatible cache file on disk: recreate empty cache
+            let empty = vk::PipelineCacheCreateInfo::default();
+            let cache = device
+                .create_pipeline_cache(&empty, None)
+                .unwrap_or(vk::PipelineCache::null());
+            (cache, path)
+        }
+    }
+}
+
+unsafe fn save_and_destroy_pipeline_cache(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    path: Option<&std::path::Path>,
+) {
+    if cache == vk::PipelineCache::null() {
+        return;
+    }
+    if let Some(p) = path {
+        if let Ok(data) = device.get_pipeline_cache_data(cache) {
+            if !data.is_empty() {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, &data).is_ok() {
+                    let _ = std::fs::rename(&tmp, p);
+                }
+            }
+        }
+    }
+    device.destroy_pipeline_cache(cache, None);
 }
 
 fn find_staging_memory_type(
