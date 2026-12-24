@@ -16,7 +16,10 @@ const SPV_BEM_FAR_F32_RHS1: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bem_matvec_far_f32_rhs1.spv"));
 const SPV_BEM_FAR_F32_RHS2: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bem_matvec_far_f32_rhs2.spv"));
-const SPV_FAR_P2M_DIR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/far_p2m_dir.spv"));
+const SPV_FAR_P2M_DIR_RHS1: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/far_p2m_dir_rhs1.spv"));
+const SPV_FAR_P2M_DIR_RHS2: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/far_p2m_dir_rhs2.spv"));
 const SPV_FAR_M2L_L2P_RHS1: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/far_m2l_l2p_f32_rhs1.spv"));
 const SPV_FAR_M2L_L2P_RHS2: &[u8] =
@@ -1591,6 +1594,7 @@ pub struct VulkanBackend {
     all_rigid: bool,
     last_precision: PrecisionMode,
     near_precision: PrecisionMode,
+    prec_sweeps: usize,
     use_mlfmm_next: bool,
     prefetched_plan: Option<(f64, std::thread::JoinHandle<FarPlanHost>)>,
 }
@@ -1748,22 +1752,8 @@ impl VulkanBackend {
             ];
             let p2m_push = size_of::<FarP2mPush>() as u32;
             let pipe_far_p2m = [
-                ComputePipe::create_with_spec(
-                    &device,
-                    pipe_cache,
-                    SPV_FAR_P2M_DIR,
-                    5,
-                    p2m_push,
-                    &[(0, 1)],
-                )?,
-                ComputePipe::create_with_spec(
-                    &device,
-                    pipe_cache,
-                    SPV_FAR_P2M_DIR,
-                    5,
-                    p2m_push,
-                    &[(0, 2)],
-                )?,
+                ComputePipe::create(&device, pipe_cache, SPV_FAR_P2M_DIR_RHS1, 5, p2m_push)?,
+                ComputePipe::create(&device, pipe_cache, SPV_FAR_P2M_DIR_RHS2, 5, p2m_push)?,
             ];
             let m2l_push = size_of::<FarM2lPush>() as u32;
             let pipe_far_m2l = [
@@ -1966,6 +1956,10 @@ impl VulkanBackend {
                 all_rigid: true,
                 last_precision: PrecisionMode::Mixed,
                 near_precision: PrecisionMode::Fp64,
+                prec_sweeps: std::env::var("GPU_HRTF_PREC_SWEEPS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(NEAR_PREC_SWEEPS),
                 use_mlfmm_next: false,
                 prefetched_plan: None,
             })
@@ -2388,7 +2382,7 @@ impl VulkanBackend {
                 (res.ds_gs_y_ab, res.ds_gs_y_ba)
             };
             let color_stride = 2u32;
-            let sweeps = NEAR_PREC_SWEEPS;
+            let sweeps = self.prec_sweeps;
             let omega = NEAR_PREC_OMEGA as f32;
             let mut use_ab = true;
             for s in 0..sweeps {

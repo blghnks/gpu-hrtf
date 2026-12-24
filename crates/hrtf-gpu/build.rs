@@ -20,7 +20,7 @@ fn main() {
         let stem = path.file_stem().unwrap().to_str().unwrap();
         if matches!(
             stem,
-            "far_m2l_l2p_f32" | "bem_matvec_far_f32" | "block_gs_sweep_f32"
+            "far_m2l_l2p_f32" | "bem_matvec_far_f32" | "block_gs_sweep_f32" | "far_p2m_dir"
         ) {
             compile_shader_with_defs(&path, &out_dir, &format!("{stem}_rhs1"), &["-DNUM_RHS=1"]);
             compile_shader_with_defs(&path, &out_dir, &format!("{stem}_rhs2"), &["-DNUM_RHS=2"]);

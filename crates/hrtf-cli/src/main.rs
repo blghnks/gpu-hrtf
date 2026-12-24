@@ -1256,6 +1256,21 @@ fn main() -> Result<()> {
     }
 
     let elapsed = t_total.elapsed().as_secs_f64();
+    let bt = backend.timings();
+    if bt.matvec_calls > 0 {
+        println!(
+            "GPU timings ({} iters): near_asm={:.2}s blk_inv={:.2}s prec={:.2}s far={:.2}s spmv={:.2}s gmres={:.2}s sync={:.2}s eval={:.2}s",
+            bt.matvec_calls,
+            bt.near_assemble_gpu_ms / 1e3,
+            bt.block_invert_cpu_ms / 1e3,
+            bt.block_jacobi_gpu_ms / 1e3,
+            bt.far_matvec_gpu_ms / 1e3,
+            bt.spmv_gpu_ms / 1e3,
+            bt.gmres_gpu_ms / 1e3,
+            bt.matvec_xfer_sync_ms / 1e3,
+            bt.eval_gpu_ms / 1e3,
+        );
+    }
     println!(
         "Done in {elapsed:.2}s ({:.1} ms/freq) | peak VRAM: {:.1} MiB | peak RSS: {:.1} MiB",
         elapsed * 1e3 / (frequencies.len() as f64),
